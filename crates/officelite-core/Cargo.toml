@@ -1,0 +1,16 @@
+[package]
+name = "officelite-core"
+description = "Native Office (docx/xlsx/pptx) to PDF conversion engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Every dependency is MIT and/or Apache-2.0 licensed (see THIRD_PARTY_LICENSES.md).
+roxmltree = "0.21"
+quick-xml = "0.42"
+miniz_oxide = "0.9"
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+subsetter = { version = "0.2", default-features = false }
+memmap2 = "0.9"
+rustc-hash = "2"

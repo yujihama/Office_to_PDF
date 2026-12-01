@@ -1,18 +1,9 @@
-# Byte-compiled / caches
+target/
 __pycache__/
-*.py[cod]
-*$py.class
+*.pyc
 *.egg-info/
-.eggs/
-build/
-dist/
-
-# Environments
 .venv/
-venv/
-ENV/
-
-# OS / IDE
-.DS_Store
-.vscode/
-.idea/
+dist/
+build/
+*.so
+*.pdf.tmp*

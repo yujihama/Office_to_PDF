@@ -1,0 +1,13 @@
+[package]
+name = "officelite-cli"
+description = "Command line Office (docx/xlsx/pptx) to PDF converter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "officelite-pdf"
+path = "src/main.rs"
+
+[dependencies]
+officelite-core = { path = "../officelite-core" }
