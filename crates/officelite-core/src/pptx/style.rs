@@ -190,7 +190,7 @@ impl<'a> Reader<'a> {
                 }
                 "cs" => {
                     if let Some(t) = attr(c, "typeface") {
-                        // Theme references (`+mj-cs`) resolve to "" in the shared theme reader -> unspecified.
+                        // Theme references (`+mj-cs` / `+mn-cs`) resolve to the theme's complex-script font.
                         let name = self.theme.resolve_font(t);
                         if !name.is_empty() {
                             r.cs = Some(fonts.family(name));

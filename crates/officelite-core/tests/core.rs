@@ -490,3 +490,14 @@ fn shaped_text_survives_pdf_output() {
     assert!(text.contains("] TJ"), "shaped runs are positioned glyph by glyph");
     assert!(!text.contains("Ts [<") || text.contains("0 Ts"), "text rise must be reset after marks");
 }
+
+#[test]
+fn cjk_after_rtl_text_still_breaks_between_characters() {
+    let Some(mut ctx) = ctx() else { return };
+    let text = "Global summary / ملخص عالمي / 全球摘要";
+    let full = layout_one(&mut ctx, text, officelite_core::ir::TextDir::Ltr, 2000.0).lines[0].width;
+    // A width that cuts into the CJK word: the line must break inside it, not before it.
+    let lay = layout_one(&mut ctx, text, officelite_core::ir::TextDir::Ltr, full - 14.0);
+    let first: String = lay.lines[0].runs.iter().map(|r| r.text.as_str()).collect();
+    assert!(first.contains('全'), "first line should end inside the CJK word: {:?}", first);
+}

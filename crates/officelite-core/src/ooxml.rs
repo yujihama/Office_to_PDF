@@ -162,6 +162,9 @@ pub struct Theme {
     pub major_ea: String,
     pub minor_latin: String,
     pub minor_ea: String,
+    /// Complex-script fonts (`a:cs`, or the Arabic per-script font when `a:cs` is empty).
+    pub major_cs: String,
+    pub minor_cs: String,
 }
 
 impl Default for Theme {
@@ -183,7 +186,15 @@ impl Default for Theme {
         ] {
             colors.insert(k.to_string(), Color::from_hex(v).unwrap());
         }
-        Theme { colors, major_latin: String::new(), major_ea: String::new(), minor_latin: String::new(), minor_ea: String::new() }
+        Theme {
+            colors,
+            major_latin: String::new(),
+            major_ea: String::new(),
+            minor_latin: String::new(),
+            minor_ea: String::new(),
+            major_cs: String::new(),
+            minor_cs: String::new(),
+        }
     }
 }
 
@@ -211,6 +222,16 @@ impl Theme {
             }
         }
         if let Some(fs) = descendant(root, "fontScheme") {
+            let read_cs = |parent: &str| -> String {
+                let Some(p) = child(fs, parent) else { return String::new() };
+                let cs = child(p, "cs").and_then(|n| attr(n, "typeface")).unwrap_or("").to_string();
+                if !cs.is_empty() {
+                    return cs;
+                }
+                children(p, "font").find(|f| attr(*f, "script") == Some("Arab")).and_then(|f| attr(f, "typeface")).unwrap_or("").to_string()
+            };
+            theme.major_cs = read_cs("majorFont");
+            theme.minor_cs = read_cs("minorFont");
             let read = |parent: &str| -> (String, String) {
                 let Some(p) = child(fs, parent) else { return (String::new(), String::new()) };
                 let latin = child(p, "latin").and_then(|n| attr(n, "typeface")).unwrap_or("").to_string();
@@ -252,7 +273,8 @@ impl Theme {
             "+mn-lt" => &self.minor_latin,
             "+mj-ea" => &self.major_ea,
             "+mn-ea" => &self.minor_ea,
-            "+mj-cs" | "+mn-cs" => "",
+            "+mj-cs" => &self.major_cs,
+            "+mn-cs" => &self.minor_cs,
             other => other,
         }
     }

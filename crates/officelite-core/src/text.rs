@@ -185,6 +185,8 @@ pub(crate) struct Item {
     /// Glyph of a simple unit (unused when `gn > 0`).
     gid: u16,
     kind: Kind,
+    /// The glyph comes from a script fallback font (its line metrics are capped).
+    fb: bool,
     /// Bidi embedding level (odd = right-to-left).
     level: u8,
     slot: u32,
@@ -200,7 +202,7 @@ pub(crate) struct Item {
 
 impl Item {
     fn simple(ch: char, gid: u16, kind: Kind, level: u8, slot: u32, span: u32, adv: f32) -> Item {
-        Item { ch, last: ch, gid, kind, level, slot, span, adv, g0: 0, gn: 0, t0: 0, t1: 0 }
+        Item { ch, last: ch, gid, kind, fb: false, level, slot, span, adv, g0: 0, gn: 0, t0: 0, t1: 0 }
     }
 }
 
@@ -268,6 +270,8 @@ pub fn layout_paragraph(ctx: &mut FontCtx, para: &Paragraph, width: f32, scale: 
     items.clear();
     let mut sizes: Vec<f32> = std::mem::take(&mut ctx.scratch_lines.sizes);
     sizes.clear();
+    let mut caps: Vec<f32> = std::mem::take(&mut ctx.scratch_lines.caps);
+    caps.clear();
     let mut first_chain: Option<u32> = None;
     let mut sglyphs: Vec<SGlyph> = Vec::new();
 
@@ -311,6 +315,7 @@ pub fn layout_paragraph(ctx: &mut FontCtx, para: &Paragraph, width: f32, scale: 
         let size = effective_size(&sp.font) * scale;
         first_chain.get_or_insert(chain);
         sizes.push(size);
+        caps.push(ctx.fallback_line_cap(chain));
         if !complex {
             // Hot path: try the chain's first face directly; anything else goes through `push_simple`.
             let (s0, f0) = match ctx.chain_first_slot(chain) {
@@ -394,6 +399,7 @@ pub fn layout_paragraph(ctx: &mut FontCtx, para: &Paragraph, width: f32, scale: 
         para,
         sglyphs: &sglyphs,
         sizes: &sizes,
+        caps: &caps,
         width,
         left,
         first_x,
@@ -494,6 +500,7 @@ pub fn layout_paragraph(ctx: &mut FontCtx, para: &Paragraph, width: f32, scale: 
     drop(builder);
     ctx.scratch_lines = scratch;
     ctx.scratch_lines.sizes = sizes;
+    ctx.scratch_lines.caps = caps;
     let height = lines.iter().map(|l| l.height).sum();
     ctx.scratch_items = items;
     ParaLayout { lines, height }
@@ -514,9 +521,11 @@ fn push_simple(ctx: &mut FontCtx, items: &mut Vec<Item>, chain: u32, span: u32, 
         return;
     }
     let mapped = map_char(ch);
-    let (slot, gid, adv) = ctx.glyph(chain, mapped);
+    let (slot, gid, adv, fb) = ctx.glyph_ex(chain, mapped);
     let upem = ctx.slot(slot).face.upem;
-    items.push(Item::simple(mapped, gid, kind_of(ch), level, slot, span, adv as f32 / upem * size));
+    let mut it = Item::simple(mapped, gid, kind_of(ch), level, slot, span, adv as f32 / upem * size);
+    it.fb = fb;
+    items.push(it);
 }
 
 /// Turn the text of one span into items, shaping complex-script runs.
@@ -530,13 +539,18 @@ fn shape_span(ctx: &mut FontCtx, items: &mut Vec<Item>, sglyphs: &mut Vec<SGlyph
         level: u8,
         group: u16,
         complex: bool,
+        fb: bool,
     }
     let mut seg: Option<Seg> = None;
 
     let flush = |ctx: &mut FontCtx, items: &mut Vec<Item>, sglyphs: &mut Vec<SGlyph>, seg: Seg| {
         let seg_text = &text[seg.start..seg.end];
         if seg.complex {
+            let first = items.len();
             if shape_segment(ctx, items, sglyphs, span, size, seg_text, seg.start, seg.slot, seg.level) {
+                for it in &mut items[first..] {
+                    it.fb = seg.fb;
+                }
                 return;
             }
         }
@@ -546,10 +560,12 @@ fn shape_span(ctx: &mut FontCtx, items: &mut Vec<Item>, sglyphs: &mut Vec<SGlyph
             }
             let mapped = map_char(ch);
             let (gid, adv) = ctx.slot(seg.slot).face.glyph(mapped);
-            let (slot, gid, adv) = if gid != 0 || script::is_mark(ch) { (seg.slot, gid, adv) } else { ctx.glyph(chain, mapped) };
+            let (slot, gid, adv, fb) = if gid != 0 || script::is_mark(ch) { (seg.slot, gid, adv, seg.fb) } else { ctx.glyph_ex(chain, mapped) };
             let upem = ctx.slot(slot).face.upem;
             let _ = b;
-            items.push(Item::simple(mapped, gid, kind_of(ch), seg.level, slot, span, adv as f32 / upem * size));
+            let mut it = Item::simple(mapped, gid, kind_of(ch), seg.level, slot, span, adv as f32 / upem * size);
+            it.fb = fb;
+            items.push(it);
         }
     };
 
@@ -572,9 +588,12 @@ fn shape_span(ctx: &mut FontCtx, items: &mut Vec<Item>, sglyphs: &mut Vec<SGlyph
         let group = script_group(ch);
         let needs = script::needs_shaping(ch) || level % 2 == 1;
         // Choose the font: marks and joiners stay with their base; neutrals stay in the current run when possible.
-        let slot = match &seg {
-            Some(s) if group == 0 && (script::is_mark(ch) || ch == ZWJ || ch == ZWNJ || ctx.slot(s.slot).face.glyph(map_char(ch)).0 != 0) => s.slot,
-            _ => ctx.glyph(chain, map_char(ch)).0,
+        let (slot, fb) = match &seg {
+            Some(s) if group == 0 && (script::is_mark(ch) || ch == ZWJ || ch == ZWNJ || ctx.slot(s.slot).face.glyph(map_char(ch)).0 != 0) => (s.slot, s.fb),
+            _ => {
+                let (s, _, _, fb) = ctx.glyph_ex(chain, map_char(ch));
+                (s, fb)
+            }
         };
         let joins = match &seg {
             Some(s) => s.slot == slot && s.level == level && (group == 0 || s.group == 0 || s.group == group),
@@ -591,7 +610,7 @@ fn shape_span(ctx: &mut FontCtx, items: &mut Vec<Item>, sglyphs: &mut Vec<SGlyph
             if let Some(s) = seg.take() {
                 flush(ctx, items, sglyphs, s);
             }
-            seg = Some(Seg { start: b, end: b + ch.len_utf8(), slot, level, group, complex: needs });
+            seg = Some(Seg { start: b, end: b + ch.len_utf8(), slot, level, group, complex: needs, fb });
         }
     }
     if let Some(s) = seg.take() {
@@ -669,6 +688,8 @@ struct LineBuilder<'a> {
     para: &'a Paragraph,
     sglyphs: &'a [SGlyph],
     sizes: &'a [f32],
+    /// Per span: largest line height (em) a fallback font may contribute.
+    caps: &'a [f32],
     width: f32,
     left: f32,
     first_x: f32,
@@ -688,6 +709,7 @@ pub(crate) struct LineScratch {
     groups: Vec<Group>,
     order: Vec<usize>,
     sizes: Vec<f32>,
+    caps: Vec<f32>,
 }
 
 /// A group of items drawn as one glyph run.
@@ -718,9 +740,19 @@ impl<'a> LineBuilder<'a> {
         for it in slice.iter().filter(|it| it.kind != Kind::Tab) {
             let size = self.sizes[it.span as usize];
             let f = &self.ctx.slot(it.slot).face;
-            asc = asc.max(f.ascent * size);
-            desc = desc.max(f.descent * size);
-            natural = natural.max(f.line_height * size);
+            let (mut a, mut d, mut lh) = (f.ascent, f.descent, f.line_height);
+            if it.fb {
+                let cap = self.caps[it.span as usize];
+                if lh > cap {
+                    let k = cap / lh;
+                    a *= k;
+                    d *= k;
+                    lh = cap;
+                }
+            }
+            asc = asc.max(a * size);
+            desc = desc.max(d * size);
+            natural = natural.max(lh * size);
         }
         if natural == 0.0 {
             // Empty line: use the font of the span at this position (or the paragraph default).

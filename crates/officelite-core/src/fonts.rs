@@ -1095,14 +1095,31 @@ impl FontCtx {
     /// `chain` first, then a script-specific fallback font. Glyph id 0 = nothing can show it.
     #[inline]
     pub fn glyph(&mut self, chain: u32, ch: char) -> (u32, u16, u16) {
+        let (s, g, a, _) = self.glyph_ex(chain, ch);
+        (s, g, a)
+    }
+
+    /// Like [`FontCtx::glyph`], also telling whether the face is a script fallback (a font the
+    /// document did not ask for).
+    #[inline]
+    pub fn glyph_ex(&mut self, chain: u32, ch: char) -> (u32, u16, u16, bool) {
         let slots = &self.chains[chain as usize].0;
         for &s in slots {
             let (g, a) = self.faces[s as usize].face.glyph(ch);
             if g != 0 {
-                return (s, g, a);
+                return (s, g, a, false);
             }
         }
-        self.glyph_fallback(chain, ch)
+        let (s, g, a) = self.glyph_fallback(chain, ch);
+        (s, g, a, true)
+    }
+
+    /// Largest line height (in em) a fallback font may impose on a line of this chain: script
+    /// fallbacks such as Noto Sans Arabic (2.1 em) would otherwise double the line spacing of a
+    /// document written for Arial or Times New Roman (1.15 em).
+    pub fn fallback_line_cap(&self, chain: u32) -> f32 {
+        let primary = self.chain_first_slot(chain).map(|s| self.faces[s as usize].face.line_height).unwrap_or(1.2);
+        (primary * 1.1).max(1.2)
     }
 
     #[cold]

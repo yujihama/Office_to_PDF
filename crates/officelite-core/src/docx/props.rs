@@ -151,6 +151,13 @@ pub struct RProps {
     pub vert: Option<VertAlign>,
     pub caps: Option<bool>,
     pub vanish: Option<bool>,
+    /// Complex-script formatting (`w:szCs`, `w:bCs`, `w:iCs`): Word applies these, not `sz`/`b`/`i`,
+    /// to Arabic, Hebrew, Indic, Thai ... text and to every character of a `w:rtl` run.
+    pub size_cs: Option<f32>,
+    pub bold_cs: Option<bool>,
+    pub italic_cs: Option<bool>,
+    /// `w:rtl` / `w:cs`: the whole run is formatted as complex script.
+    pub cs_run: Option<bool>,
 }
 
 macro_rules! merge_fields {
@@ -159,7 +166,7 @@ macro_rules! merge_fields {
 
 impl RProps {
     pub fn merge(&mut self, o: &RProps) {
-        merge_fields!(self, o, latin, ea, cs, size, bold, italic, underline, strike, color, highlight, vert, caps, vanish);
+        merge_fields!(self, o, latin, ea, cs, size, bold, italic, underline, strike, color, highlight, vert, caps, vanish, size_cs, bold_cs, italic_cs, cs_run);
     }
 
     pub fn merged(mut self, o: &RProps) -> RProps {
@@ -182,6 +189,61 @@ impl RProps {
             ..Default::default()
         }
     }
+
+    /// Font for complex-script text: the `cs` family first and the `*Cs` size / bold / italic.
+    pub fn font_cs(&self, auto_color: Color) -> FontSpec {
+        let mut f = self.font(auto_color);
+        if let Some(cs) = self.cs {
+            f.latin = cs;
+        }
+        f.size = self.size_cs.or(self.size).unwrap_or(10.0).clamp(1.0, 400.0);
+        f.bold = self.bold_cs.unwrap_or(false);
+        f.italic = self.italic_cs.unwrap_or(false);
+        f
+    }
+}
+
+/// Characters Word formats with the complex-script properties.
+pub fn is_cs_char(ch: char) -> bool {
+    let cp = ch as u32;
+    cp >= 0x0590
+        && matches!(cp,
+            0x0590..=0x08FF        // Hebrew, Arabic, Syriac, Thaana, N'Ko, ...
+            | 0x0900..=0x0DFF      // Indic scripts
+            | 0x0E00..=0x0FFF      // Thai, Lao, Tibetan
+            | 0x1000..=0x109F      // Myanmar
+            | 0x1780..=0x17FF      // Khmer
+            | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFC)
+}
+
+/// Split run text into (text, is_complex_script) pieces. Neutral characters (spaces, digits,
+/// punctuation) stay with the preceding piece.
+pub fn split_cs(text: &str) -> Vec<(&str, bool)> {
+    let mut out: Vec<(&str, bool)> = Vec::new();
+    let mut start = 0usize;
+    let mut cur: Option<bool> = None;
+    for (b, ch) in text.char_indices() {
+        let strong = if is_cs_char(ch) {
+            Some(true)
+        } else if ch.is_alphabetic() {
+            Some(false)
+        } else {
+            None
+        };
+        if let (Some(s), Some(c)) = (strong, cur) {
+            if s != c {
+                out.push((&text[start..b], c));
+                start = b;
+            }
+        }
+        if strong.is_some() {
+            cur = strong;
+        }
+    }
+    if start < text.len() {
+        out.push((&text[start..], cur.unwrap_or(false)));
+    }
+    out
 }
 
 fn theme_font<'a>(theme: &'a Theme, key: &str) -> &'a str {
@@ -213,14 +275,21 @@ pub fn parse_rpr(rpr: Node, ctx: &mut FontCtx, theme: &Theme) -> RProps {
                 if let Some(n) = ea {
                     p.ea = Some(ctx.family(n));
                 }
-                // `cstheme` would need the theme's complex-script fonts, which `Theme` does not carry.
-                if let Some(n) = attr(el, "cs") {
+                let cs = attr(el, "cstheme")
+                    .map(|k| if k.starts_with("major") { theme.major_cs.as_str() } else { theme.minor_cs.as_str() })
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| attr(el, "cs"));
+                if let Some(n) = cs {
                     p.cs = Some(ctx.family(n));
                 }
             }
             "sz" => p.size = attr_f64(el, "val").map(|v| v as f32 / 2.0),
+            "szCs" => p.size_cs = attr_f64(el, "val").map(|v| v as f32 / 2.0),
             "b" => p.bold = Some(on()),
             "i" => p.italic = Some(on()),
+            "bCs" => p.bold_cs = Some(on()),
+            "iCs" => p.italic_cs = Some(on()),
+            "rtl" | "cs" => p.cs_run = Some(on()),
             "caps" | "smallCaps" => p.caps = Some(on()),
             "vanish" => p.vanish = Some(on()),
             "strike" | "dstrike" => p.strike = Some(on()),

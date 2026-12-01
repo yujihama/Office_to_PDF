@@ -260,7 +260,17 @@ impl<'a> Dx<'a> {
             () => {
                 if !text.is_empty() {
                     let t = std::mem::take(&mut text);
-                    out.cur.push(TextSpan { text: if caps { t.to_uppercase() } else { t }, font: rp.font(auto), highlight: rp.highlight.flatten(), link: link.cloned() });
+                    let t = if caps { t.to_uppercase() } else { t };
+                    if rp.cs_run == Some(true) {
+                        out.cur.push(TextSpan { text: t, font: rp.font_cs(auto), highlight: rp.highlight.flatten(), link: link.cloned() });
+                    } else if t.chars().any(crate::docx::props::is_cs_char) {
+                        for (piece, cs) in crate::docx::props::split_cs(&t) {
+                            let font = if cs { rp.font_cs(auto) } else { rp.font(auto) };
+                            out.cur.push(TextSpan { text: piece.to_string(), font, highlight: rp.highlight.flatten(), link: link.cloned() });
+                        }
+                    } else {
+                        out.cur.push(TextSpan { text: t, font: rp.font(auto), highlight: rp.highlight.flatten(), link: link.cloned() });
+                    }
                 }
             };
         }
