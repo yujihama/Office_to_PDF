@@ -7,3 +7,4 @@ dist/
 build/
 *.so
 *.pdf.tmp*
+benchmarks/corpus/

@@ -57,6 +57,12 @@ def pdf_text(pdf: bytes | Path) -> str:
     return re.sub(r"\s+", "", "".join(page.extract_text() or "" for page in reader.pages))
 
 
+def _bidi_element():
+    from docx.oxml import OxmlElement
+
+    return OxmlElement("w:bidi")
+
+
 def make_jpeg(width: int = 320, height: int = 200) -> bytes:
     img = Image.new("RGB", (width, height))
     px = img.load()
@@ -201,6 +207,48 @@ class OfficeLiteTestSuite(unittest.TestCase):
                     self.assertTrue(pdf.startswith(b"%PDF-"))
                 except (UnsupportedOfficeFormatError, ConversionError):
                     pass
+
+    # ------------------------------------------------------------------ languages
+
+    def test_multilingual_document(self) -> None:
+        families = " ".join(available_font_families())
+        needed = {"arabic": "مرحبا", "hebrew": "שלום", "cjk": "中文报告", "dejavu": "Привет"}
+        doc = Document()
+        doc.add_paragraph("English text and Привет мир.")
+        p = doc.add_paragraph("مرحبا يا عالم")
+        p._p.get_or_add_pPr().append(_bidi_element())
+        doc.add_paragraph("שלום עולם")
+        doc.add_paragraph("这是中文报告。")
+        buf = BytesIO()
+        doc.save(buf)
+        pdf = convert_bytes(buf.getvalue())
+        text = pdf_text(pdf)
+        for family, word in needed.items():
+            if family in families:
+                self.assertIn(word.replace(" ", ""), text, f"{word!r} missing (fonts: {family})")
+        reader = PdfReader(BytesIO(pdf))
+        embedded = " ".join(str(f["/BaseFont"]) for f in (ref.get_object() for ref in reader.pages[0]["/Resources"]["/Font"].values()))
+        if "noto sans arabic" in families:
+            self.assertIn("Arabic", embedded)
+        if "noto sans cjk sc" in families:
+            # Han-only text without kana is Chinese: the Simplified Chinese glyph style is used.
+            self.assertIn("CJKsc", embedded)
+
+    def test_language_option_selects_glyph_style(self) -> None:
+        if "noto sans cjk sc" not in " ".join(available_font_families()):
+            self.skipTest("Noto CJK fonts not installed")
+        doc = Document()
+        doc.add_paragraph("骨直角")
+        buf = BytesIO()
+        doc.save(buf)
+        def fonts_for(lang):
+            pdf = convert_bytes(buf.getvalue(), options=ConversionOptions(language=lang))
+            reader = PdfReader(BytesIO(pdf))
+            return " ".join(str(f.get_object()["/BaseFont"]) for f in reader.pages[0]["/Resources"]["/Font"].values())
+        self.assertIn("CJKjp", fonts_for("ja-JP"))
+        self.assertIn("CJKsc", fonts_for("zh-CN"))
+        self.assertIn("CJKtc", fonts_for("zh-TW"))
+        self.assertIn("CJKkr", fonts_for("ko"))
 
     # ------------------------------------------------------------------ images
 
