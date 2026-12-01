@@ -1,85 +1,99 @@
-"""officelite_pdf: Ultra-lightweight, high-concurrency Office-to-PDF library.
+"""officelite_pdf: fast Office (.docx / .xlsx / .pptx) to PDF conversion without LibreOffice.
 
-Drop-in Python alternative to `libreoffice --headless --convert-to pdf` for
-`.docx`, `.xlsx`, and `.pptx` documents with ~90%+ lower concurrent memory footprint.
+The conversion engine is written in Rust and shipped as a native extension; this package
+is a thin, dependency-free Python layer on top of it.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import BinaryIO, Optional, Sequence
+from typing import BinaryIO, Optional, Sequence, Union
 
-from .backends import BackendChoice
-from .parsers import OfficeFormat, UnsupportedOfficeFormatError, detect_office_format
+from . import _native
 from .pool import (
     AsyncConverterPool,
+    BackendChoice,
+    ConversionError,
     ConversionOptions,
     ConversionResult,
     ConverterPool,
     OfficeConverter,
+    OfficeFormat,
+    UnsupportedOfficeFormatError,
+    detect_office_format,
     get_current_rss_mb,
 )
 
-__version__ = "0.1.0"
+__version__ = _native.version()
 
 _DEFAULT_CONVERTER: Optional[OfficeConverter] = None
 
 
-def _get_default_converter(backend: BackendChoice = "auto") -> OfficeConverter:
+def _get_default_converter() -> OfficeConverter:
     global _DEFAULT_CONVERTER
-    if backend == "auto":
-        if _DEFAULT_CONVERTER is None:
-            _DEFAULT_CONVERTER = OfficeConverter()
-        return _DEFAULT_CONVERTER
-    return OfficeConverter(ConversionOptions(backend=backend))
+    if _DEFAULT_CONVERTER is None:
+        _DEFAULT_CONVERTER = OfficeConverter()
+    return _DEFAULT_CONVERTER
 
 
 def convert(
-    input_path: str | Path,
-    output_path: Optional[str | Path] = None,
+    input_path: Union[str, Path],
+    output_path: Optional[Union[str, Path]] = None,
     *,
     backend: BackendChoice = "auto",
+    options: Optional[ConversionOptions] = None,
 ) -> ConversionResult:
-    """Convert a `.docx`, `.xlsx`, or `.pptx` file to PDF in-process."""
-    return _get_default_converter(backend).convert_file(input_path, output_path)
+    """Convert a `.docx`, `.xlsx` or `.pptx` file to PDF (default output: same name with `.pdf`)."""
+    conv = OfficeConverter(options) if options is not None else _get_default_converter()
+    return conv.convert_file(input_path, output_path)
 
 
 def convert_bytes(
-    data: bytes | BinaryIO,
+    data: Union[bytes, bytearray, memoryview, BinaryIO],
     *,
     filename_hint: Optional[str] = None,
-    fmt: Optional[OfficeFormat] = None,
+    fmt: Optional[str] = None,
     backend: BackendChoice = "auto",
+    options: Optional[ConversionOptions] = None,
 ) -> bytes:
-    """Convert raw Office bytes/stream directly to PDF bytes entirely in RAM (zero temp files)."""
-    res = _get_default_converter(backend).convert_bytes(data, filename_hint=filename_hint, fmt=fmt)
+    """Convert Office bytes (or a binary stream) to PDF bytes entirely in memory."""
+    conv = OfficeConverter(options) if options is not None else _get_default_converter()
+    res = conv.convert_bytes(data, filename_hint=filename_hint, fmt=fmt)
     assert res.pdf_bytes is not None
     return res.pdf_bytes
 
 
 def convert_batch(
-    inputs: Sequence[str | Path | tuple[str | Path, Optional[str | Path]]],
+    inputs: Sequence[Union[str, Path, tuple]],
     *,
-    max_workers: int = 4,
+    max_workers: Optional[int] = None,
     mode: str = "thread",
     backend: BackendChoice = "auto",
-) -> list[ConversionResult]:
-    """Convert a batch of Office files concurrently with bounded memory."""
-    opts = ConversionOptions(backend=backend)
-    with ConverterPool(max_workers=max_workers, mode=mode, options=opts) as pool:  # type: ignore[arg-type]
-        return pool.convert_batch(inputs)
+    options: Optional[ConversionOptions] = None,
+    return_exceptions: bool = False,
+) -> list:
+    """Convert a batch of Office files concurrently."""
+    with ConverterPool(max_workers=max_workers, mode=mode, options=options) as pool:  # type: ignore[arg-type]
+        return pool.convert_batch(inputs, return_exceptions=return_exceptions)
+
+
+def available_font_families(font_dirs: Sequence[Union[str, Path]] = ()) -> list:
+    """Font families the engine can use (normalised names)."""
+    return _native.font_families([str(d) for d in font_dirs])
 
 
 __all__ = [
     "__version__",
     "AsyncConverterPool",
     "BackendChoice",
+    "ConversionError",
     "ConversionOptions",
     "ConversionResult",
     "ConverterPool",
     "OfficeConverter",
     "OfficeFormat",
     "UnsupportedOfficeFormatError",
+    "available_font_families",
     "convert",
     "convert_batch",
     "convert_bytes",

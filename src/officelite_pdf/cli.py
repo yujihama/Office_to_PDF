@@ -1,121 +1,127 @@
-"""CLI entrypoint: `officelite-pdf`."""
+"""`officelite-pdf` command installed with the Python package.
+
+Mirrors the options of the standalone Rust binary of the same name.
+"""
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import sys
 import time
 
+from . import __version__
 from .pool import ConversionOptions, ConverterPool, get_current_rss_mb
 
-SUPPORTED_EXTS = {".docx", ".docm", ".dotx", ".xlsx", ".xlsm", ".xltx", ".pptx", ".pptm", ".potx"}
+SUPPORTED_EXTS = {".docx", ".docm", ".dotx", ".dotm", ".xlsx", ".xlsm", ".xltx", ".xltm", ".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm"}
 
 
-def _collect_jobs(inputs: list[str], output: str | None) -> list[tuple[Path, Path | None]]:
+def _collect_jobs(inputs: list, output: str | None) -> list:
     paths = [Path(p) for p in inputs]
     if len(paths) == 1 and paths[0].is_file():
-        out_p: Path | None = None
+        out_p = None
         if output:
             cand = Path(output)
-            out_p = (cand / f"{paths[0].stem}.pdf") if (cand.exists() and cand.is_dir()) else cand
-        return [(paths[0], out_p)]
+            out_p = (cand / f"{paths[0].stem}.pdf") if cand.is_dir() else cand
+        return [(paths[0], out_p or paths[0].with_suffix(".pdf"))]
 
     out_dir = Path(output) if output else None
-    if out_dir:
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-    discovered: list[tuple[Path, Path]] = []
+    discovered = []
     for p in paths:
         if p.is_dir():
             for child in sorted(p.rglob("*")):
                 if child.is_file() and child.suffix.lower() in SUPPORTED_EXTS and not child.name.startswith("~$"):
                     rel = child.relative_to(p)
-                    dest = (out_dir / rel.with_suffix(".pdf")) if out_dir else child.with_suffix(".pdf")
-                    discovered.append((child, dest))
-        elif p.is_file() and p.suffix.lower() in SUPPORTED_EXTS:
-            dest = (out_dir / f"{p.stem}.pdf") if out_dir else p.with_suffix(".pdf")
-            discovered.append((p, dest))
+                    discovered.append((child, (out_dir / rel.with_suffix(".pdf")) if out_dir else child.with_suffix(".pdf")))
+        elif p.is_file():
+            discovered.append((p, (out_dir / f"{p.stem}.pdf") if out_dir else p.with_suffix(".pdf")))
 
-    # Disambiguate colliding output paths (e.g. `report.docx` + `report.xlsx` -> `report_docx.pdf`, `report_xlsx.pdf`)
-    dest_counts = Counter(dest for _, dest in discovered)
-    jobs: list[tuple[Path, Path | None]] = []
+    # `report.docx` + `report.xlsx` -> `report_docx.pdf`, `report_xlsx.pdf`
+    counts = Counter(dest for _, dest in discovered)
+    jobs = []
     for src, dest in discovered:
-        if dest_counts[dest] > 1:
-            ext_tag = src.suffix.lstrip(".").lower()
-            dest = dest.with_name(f"{src.stem}_{ext_tag}.pdf")
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        if counts[dest] > 1:
+            dest = dest.with_name(f"{src.stem}_{src.suffix.lstrip('.').lower()}.pdf")
         jobs.append((src, dest))
     return jobs
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="officelite-pdf",
-        description="Lightweight, low-memory concurrent Office (.docx/.xlsx/.pptx) to PDF converter.",
-    )
-    parser.add_argument("inputs", nargs="+", help="Input Office file(s) or directory.")
-    parser.add_argument("-o", "--output", help="Output PDF path (single input) or output directory (batch).")
-    parser.add_argument("-w", "--workers", type=int, default=4, help="Concurrent worker count (default: 4).")
-    parser.add_argument(
-        "--mode",
-        choices=["thread", "process"],
-        default="thread",
-        help="Concurrency mode: 'thread' (lowest shared RAM) or 'process' (isolated workers).",
-    )
-    parser.add_argument(
-        "--backend",
-        choices=["auto", "cairo", "reportlab"],
-        default="auto",
-        help="PDF rendering backend (default: auto).",
-    )
-    parser.add_argument("--max-image-px", type=int, default=1600, help="Downsample embedded images larger than N px.")
-    parser.add_argument("--json", action="store_true", help="Print conversion telemetry as JSON.")
+def main(argv: list | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="officelite-pdf", description="Fast Office (.docx/.xlsx/.pptx) to PDF converter.")
+    parser.add_argument("inputs", nargs="+", help="Office file(s) and/or directories (searched recursively).")
+    parser.add_argument("-o", "--output", help="Output PDF (single input) or output directory (several inputs).")
+    parser.add_argument("-w", "--workers", type=int, default=None, help="Files converted in parallel (default: CPU cores).")
+    parser.add_argument("--mode", choices=["thread", "process"], default="thread", help="thread (default, one process) or process (isolated workers).")
+    parser.add_argument("--compress", type=int, default=3, help="PDF compression level 0-9 (default 3).")
+    parser.add_argument("--gridlines", choices=["on", "off"], default=None, help="Force spreadsheet gridlines on/off.")
+    parser.add_argument("--fit-width", action="store_true", help="Shrink wide spreadsheets to one page width.")
+    parser.add_argument("--max-pages", type=int, default=0, help="Stop after N pages per document.")
+    parser.add_argument("--font-dir", action="append", default=[], help="Additional font directory (repeatable).")
+    parser.add_argument("--json", action="store_true", help="Print results as JSON.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="Only print errors.")
+    parser.add_argument("-V", "--version", action="version", version=f"officelite-pdf {__version__}")
+    # Options of version 0.1, accepted and ignored.
+    parser.add_argument("--backend", default="auto", help=argparse.SUPPRESS)
+    parser.add_argument("--max-image-px", type=int, default=0, help=argparse.SUPPRESS)
 
     args = parser.parse_args(argv)
     jobs = _collect_jobs(args.inputs, args.output)
     if not jobs:
-        print("Error: No supported Office files (.docx, .xlsx, .pptx) found.", file=sys.stderr)
+        print("error: no .docx / .xlsx / .pptx files found", file=sys.stderr)
         return 1
 
+    opts = ConversionOptions(
+        compress_level=args.compress,
+        sheet_gridlines=None if args.gridlines is None else args.gridlines == "on",
+        sheet_fit_width=args.fit_width,
+        max_pages=args.max_pages,
+        font_dirs=tuple(args.font_dir),
+    )
+    workers = max(1, min(args.workers or (os.cpu_count() or 1), len(jobs)))
     t0 = time.perf_counter()
-    opts = ConversionOptions(backend=args.backend, max_image_px=args.max_image_px)
-    with ConverterPool(max_workers=args.workers, mode=args.mode, options=opts) as pool:
-        results = pool.convert_batch(jobs)
+    with ConverterPool(max_workers=workers, mode=args.mode, options=opts) as pool:
+        results = pool.convert_batch(jobs, return_exceptions=True)
     wall_ms = (time.perf_counter() - t0) * 1000.0
-    peak_rss = max((r.worker_rss_mb for r in results), default=get_current_rss_mb())
+    failed = sum(1 for r in results if isinstance(r, Exception))
 
     if args.json:
+        items = []
+        for (src, dest), r in zip(jobs, results):
+            if isinstance(r, Exception):
+                items.append({"input": str(src), "output": str(dest), "ok": False, "error": str(r)})
+            else:
+                items.append(
+                    {
+                        "input": str(src),
+                        "output": r.output_path,
+                        "ok": True,
+                        "format": r.format,
+                        "pages": r.pages,
+                        "pdf_size_bytes": r.pdf_size_bytes,
+                        "elapsed_ms": round(r.elapsed_ms, 2),
+                    }
+                )
         payload = {
-            "files_converted": len(results),
+            "files": len(jobs),
+            "failed": failed,
+            "workers": workers,
             "wall_time_ms": round(wall_ms, 2),
-            "peak_rss_mb": round(peak_rss, 2),
-            "results": [
-                {
-                    "input": r.input_name,
-                    "output": r.output_path,
-                    "format": r.format,
-                    "backend": r.backend_used,
-                    "pages": r.pages,
-                    "pdf_size_bytes": r.pdf_size_bytes,
-                    "elapsed_ms": round(r.elapsed_ms, 2),
-                }
-                for r in results
-            ],
+            "peak_rss_mb": round(get_current_rss_mb(), 2),
+            "results": items,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        for r in results:
-            print(
-                f"[OK] {r.input_name} -> {r.output_path} "
-                f"({r.pages}p, {r.pdf_size_bytes / 1024:.1f} KiB, {r.elapsed_ms:.1f} ms, backend={r.backend_used})"
-            )
-        print(
-            f"Summary: {len(results)} file(s) in {wall_ms:.1f} ms | Peak RSS: {peak_rss:.1f} MiB"
-        )
-    return 0
+        for (src, dest), r in zip(jobs, results):
+            if isinstance(r, Exception):
+                print(f"[FAIL] {src}: {r}", file=sys.stderr)
+            elif not args.quiet:
+                print(f"[OK] {src} -> {r.output_path} ({r.pages} p, {r.pdf_size_bytes / 1024:.1f} KiB, {r.elapsed_ms:.1f} ms)")
+        if not args.quiet and len(jobs) > 1:
+            print(f"{len(jobs)} file(s), {failed} failed, {wall_ms:.1f} ms total, {workers} worker(s)")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

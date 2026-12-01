@@ -228,11 +228,149 @@ fn scan_file(path: &Path) -> Vec<Scanned> {
     out
 }
 
+/// Identity of a font file for cache validation.
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    path: String,
+    size: u64,
+    mtime_ns: u128,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> FileStamp {
+        let (size, mtime_ns) = match std::fs::metadata(path) {
+            Ok(m) => (m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0)),
+            Err(_) => (0, 0),
+        };
+        FileStamp { path: path.to_string_lossy().into_owned(), size, mtime_ns }
+    }
+}
+
+fn scan_files(files: &[PathBuf]) -> Vec<Scanned> {
+    // Scan in parallel when there are many files; each scan only touches a few header pages.
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+    if files.len() >= 64 && threads > 1 {
+        let chunk = files.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = files.chunks(chunk).map(|c| s.spawn(move || c.iter().flat_map(|p| scan_file(p)).collect::<Vec<_>>())).collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        })
+    } else {
+        files.iter().flat_map(|p| scan_file(p)).collect()
+    }
+}
+
+const FONT_CACHE_MAGIC: &str = "officelite-fontcache-v1";
+
+/// Location of the font index cache, or `None` when caching is disabled / impossible.
+/// `OFFICELITE_FONT_CACHE=off` disables it; any other value is used as the cache file path.
+fn font_cache_path(dirs: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os("OFFICELITE_FONT_CACHE") {
+        let s = v.to_string_lossy();
+        if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        return Some(PathBuf::from(v));
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    // One cache file per distinct directory list.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for d in dirs {
+        for b in d.to_string_lossy().bytes().chain([0u8]) {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    Some(base.join("officelite-pdf").join(format!("fonts-{:016x}.idx", h)))
+}
+
+fn read_font_cache(path: &Path, stamps: &[FileStamp]) -> Option<Vec<Scanned>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != FONT_CACHE_MAGIC {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut file_idx = 0usize;
+    let mut cur_path: Option<&str> = None;
+    for line in lines {
+        let mut f = line.split('\t');
+        match f.next()? {
+            "F" => {
+                let st = stamps.get(file_idx)?;
+                let (p, size, mtime) = (f.next()?, f.next()?.parse::<u64>().ok()?, f.next()?.parse::<u128>().ok()?);
+                if p != st.path || size != st.size || mtime != st.mtime_ns {
+                    return None;
+                }
+                cur_path = Some(p);
+                file_idx += 1;
+            }
+            "C" => {
+                let path = cur_path?;
+                let index = f.next()?.parse::<u32>().ok()?;
+                let weight = f.next()?.parse::<u16>().ok()?;
+                let italic = f.next()? == "1";
+                let families: Vec<String> = f.next()?.split('\u{1f}').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+                if families.is_empty() {
+                    return None;
+                }
+                out.push(Scanned { entry: FaceEntry { path: PathBuf::from(path), index, weight, italic }, families });
+            }
+            _ => return None,
+        }
+    }
+    // Every current file must be covered (a new font file invalidates the cache).
+    if file_idx != stamps.len() {
+        return None;
+    }
+    Some(out)
+}
+
+fn write_font_cache(path: &Path, stamps: &[FileStamp], scanned: &[Scanned]) {
+    // Paths with control characters cannot be represented in the line-based format.
+    if stamps.iter().any(|s| s.path.contains(['\t', '\n', '\r'])) {
+        return;
+    }
+    let mut text = String::with_capacity(stamps.len() * 96);
+    text.push_str(FONT_CACHE_MAGIC);
+    text.push('\n');
+    let mut k = 0usize;
+    for st in stamps {
+        text.push_str(&format!("F\t{}\t{}\t{}\n", st.path, st.size, st.mtime_ns));
+        while k < scanned.len() && scanned[k].entry.path.to_string_lossy() == st.path {
+            let s = &scanned[k];
+            let fams: Vec<String> = s.families.iter().map(|f| f.replace(['\t', '\n', '\r', '\u{1f}'], " ")).collect();
+            text.push_str(&format!("C\t{}\t{}\t{}\t{}\n", s.entry.index, s.entry.weight, s.entry.italic as u8, fams.join("\u{1f}")));
+            k += 1;
+        }
+    }
+    if k != scanned.len() {
+        return; // unexpected ordering; do not write a cache that would lose faces
+    }
+    // Best effort: failure to write (read-only file system, ...) is not an error.
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 impl FontSystem {
     /// Process-wide font system using the default system font directories
     /// (plus `OFFICELITE_FONT_DIRS`). Built on first use.
     pub fn global() -> Arc<FontSystem> {
         GLOBAL.get_or_init(|| Arc::new(FontSystem::with_dirs(&default_font_dirs()))).clone()
+    }
+
+    /// Font system made of `extra` directories / font files followed by the default system directories.
+    pub fn with_extra_dirs(extra: &[PathBuf]) -> FontSystem {
+        let mut dirs: Vec<PathBuf> = extra.to_vec();
+        dirs.extend(default_font_dirs());
+        FontSystem::with_dirs(&dirs)
     }
 
     /// Build a font system from explicit directories (searched in order; earlier wins on name clashes).
@@ -245,16 +383,19 @@ impl FontSystem {
                 collect_font_files(d, &mut files, 0);
             }
         }
-        // Scan in parallel when there are many files; each scan only touches a few header pages.
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
-        let scanned: Vec<Scanned> = if files.len() >= 64 && threads > 1 {
-            let chunk = files.len().div_ceil(threads);
-            std::thread::scope(|s| {
-                let handles: Vec<_> = files.chunks(chunk).map(|c| s.spawn(move || c.iter().flat_map(|p| scan_file(p)).collect::<Vec<_>>())).collect();
-                handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-            })
-        } else {
-            files.iter().flat_map(|p| scan_file(p)).collect()
+        // Parsing ~100 font files costs several milliseconds, more than converting a small document.
+        // The result is therefore cached on disk, keyed by every file's path, size and mtime.
+        let stamps: Vec<FileStamp> = files.iter().map(|p| FileStamp::of(p)).collect();
+        let cache_path = font_cache_path(dirs);
+        let scanned: Vec<Scanned> = match cache_path.as_deref().and_then(|p| read_font_cache(p, &stamps)) {
+            Some(s) => s,
+            None => {
+                let s = scan_files(&files);
+                if let Some(p) = &cache_path {
+                    write_font_cache(p, &stamps, &s);
+                }
+                s
+            }
         };
         let mut faces = Vec::with_capacity(scanned.len());
         let mut by_family: FxHashMap<String, Vec<u16>> = FxHashMap::default();

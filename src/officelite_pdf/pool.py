@@ -1,34 +1,36 @@
-"""Memory-bounded concurrent conversion pool (`ThreadPool`, `ProcessPool`, and `asyncio`).
+"""Converter objects and bounded concurrent pools on top of the native engine.
 
-Why this eliminates LibreOffice's concurrent startup bottleneck:
-- No `soffice.bin` subprocess cold-start, no `javaldx` probe, and no profile directory lockfiles.
-- In `"thread"` mode (default), workers share a single process and font catalog (~60-95 MB total RSS
-  even at 8-16x concurrency), releasing the GIL during Cairo C PDF surface rendering.
-- In `"process"` mode (for strict isolation on huge untrusted files), `max_tasks_per_child` and an
-  RSS soft-limit trigger `gc.collect()` or worker recycling so long-lived servers never leak RAM.
+The heavy lifting happens in Rust (`officelite_pdf._native`) with the GIL released, so a
+plain thread pool converts documents on all CPU cores inside a single process.
 """
 
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
-import gc
-from io import BytesIO
+from concurrent.futures import Executor, Future, ProcessPoolExecutor, ThreadPoolExecutor
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import resource
 import sys
 import threading
 import time
-from typing import BinaryIO, Literal, Optional, Sequence
+from typing import BinaryIO, Literal, Optional, Sequence, Union
 
-from .backends import BackendChoice, create_backend
-from .parsers import OfficeFormat, detect_office_format, iter_office_pages
+from . import _native
+
+OfficeFormat = Literal["docx", "xlsx", "pptx"]
+# "cairo" / "reportlab" are accepted for backwards compatibility and mean the same as "native".
+BackendChoice = Literal["auto", "native", "cairo", "reportlab"]
+
+UnsupportedOfficeFormatError = _native.UnsupportedOfficeFormatError
+ConversionError = _native.ConversionError
+
+PathLike = Union[str, Path]
 
 
 def get_current_rss_mb() -> float:
-    """Return current resident set size (RSS) of this process in MiB."""
+    """Return the current resident set size (RSS) of this process in MiB."""
     if sys.platform.startswith("linux"):
         try:
             with open("/proc/self/status", "r", encoding="utf-8") as fh:
@@ -43,19 +45,50 @@ def get_current_rss_mb() -> float:
     return usage / 1024.0
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ConversionOptions:
+    """Settings for a conversion.
+
+    compress_level   PDF compression 0-9. Lower = less CPU, larger files (default 3).
+    sheet_gridlines  Spreadsheets: True/False forces gridlines, None follows the sheet's print setting.
+    sheet_fit_width  Spreadsheets: shrink wide sheets to one page width.
+    max_pages        Stop after N pages (0 = no limit); handy for previews.
+    font_dirs        Extra font directories / font files searched before the system fonts.
+
+    `backend`, `max_image_px`, `custom_ttf_path` and `gc_threshold_rss_mb` exist for
+    compatibility with version 0.1. `custom_ttf_path` is treated as an extra font file;
+    the others are ignored (images are embedded without re-encoding, memory is freed
+    deterministically by the native engine).
+    """
+
     backend: BackendChoice = "auto"
-    max_image_px: int = 1600
+    compress_level: int = 3
+    sheet_gridlines: Optional[bool] = None
+    sheet_fit_width: bool = False
+    max_pages: int = 0
+    font_dirs: tuple = field(default_factory=tuple)
+    max_image_px: int = 0
     custom_ttf_path: Optional[str] = None
-    gc_threshold_rss_mb: float = 256.0
+    gc_threshold_rss_mb: float = 0.0
+
+    def _native_kwargs(self) -> dict:
+        dirs = [str(d) for d in self.font_dirs]
+        if self.custom_ttf_path:
+            dirs.insert(0, str(self.custom_ttf_path))
+        return {
+            "compress_level": int(self.compress_level),
+            "gridlines": self.sheet_gridlines,
+            "fit_width": bool(self.sheet_fit_width),
+            "max_pages": int(self.max_pages),
+            "font_dirs": dirs,
+        }
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ConversionResult:
     input_name: str
     output_path: Optional[str]
-    format: OfficeFormat
+    format: str
     backend_used: str
     pages: int
     pdf_size_bytes: int
@@ -64,143 +97,158 @@ class ConversionResult:
     pdf_bytes: Optional[bytes] = None
 
 
+def detect_office_format(source: Union[PathLike, bytes, BinaryIO], filename_hint: Optional[str] = None) -> str:
+    """Return "docx", "xlsx" or "pptx" by inspecting the package contents."""
+    if isinstance(source, (str, Path)):
+        hint = filename_hint or str(source)
+        with open(source, "rb") as fh:
+            data = fh.read()
+    else:
+        hint = filename_hint
+        data = _read_all(source)
+    return _native.detect_format(data, hint)
+
+
+def _read_all(data: Union[bytes, bytearray, memoryview, BinaryIO]) -> bytes:
+    if isinstance(data, bytes):
+        return data
+    if isinstance(data, (bytearray, memoryview)):
+        return bytes(data)
+    pos = data.tell() if hasattr(data, "tell") else None
+    raw = data.read()
+    if pos is not None and hasattr(data, "seek"):
+        try:
+            data.seek(pos)
+        except Exception:
+            pass
+    return raw
+
+
 class OfficeConverter:
-    """Thread-safe, reusable single-instance converter sharing font & backend state."""
+    """Reusable, thread-safe converter. Fonts are scanned once per process and shared."""
+
+    backend_name = "native"
 
     def __init__(self, options: Optional[ConversionOptions] = None) -> None:
         self.options = options or ConversionOptions()
-        self._backend = create_backend(self.options.backend, custom_ttf_path=self.options.custom_ttf_path)
+        self._kw = self.options._native_kwargs()
 
-    @property
-    def backend_name(self) -> str:
-        return self._backend.name
-
-    def convert_file(self, input_path: str | Path, output_path: Optional[str | Path] = None) -> ConversionResult:
+    def convert_file(self, input_path: PathLike, output_path: Optional[PathLike] = None) -> ConversionResult:
         t0 = time.perf_counter()
         in_p = Path(input_path)
-        fmt = detect_office_format(in_p, filename_hint=in_p.name)
         out_p = Path(output_path) if output_path is not None else in_p.with_suffix(".pdf")
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-
-        pages_iter = iter_office_pages(in_p, fmt=fmt, measure_fn=self._backend.measure_text)
-        with open(out_p, "wb") as out_fh:
-            page_count = self._backend.render_pages(pages_iter, out_fh, max_image_px=self.options.max_image_px)
-
-        pdf_size = out_p.stat().st_size
-        rss_now = self._maybe_gc()
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        fmt, pages, size = _native.convert_file(in_p, out_p, **self._kw)
         return ConversionResult(
             input_name=in_p.name,
             output_path=str(out_p),
             format=fmt,
-            backend_used=self._backend.name,
-            pages=page_count,
-            pdf_size_bytes=pdf_size,
-            elapsed_ms=elapsed_ms,
-            worker_rss_mb=rss_now,
+            backend_used=self.backend_name,
+            pages=pages,
+            pdf_size_bytes=size,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            worker_rss_mb=get_current_rss_mb(),
         )
 
     def convert_bytes(
         self,
-        data: bytes | BinaryIO,
+        data: Union[bytes, bytearray, memoryview, BinaryIO],
         filename_hint: Optional[str] = None,
-        fmt: Optional[OfficeFormat] = None,
+        fmt: Optional[str] = None,
     ) -> ConversionResult:
         t0 = time.perf_counter()
-        resolved_fmt = fmt or detect_office_format(data, filename_hint=filename_hint)
-        pages_iter = iter_office_pages(data, fmt=resolved_fmt, measure_fn=self._backend.measure_text, filename_hint=filename_hint)
-        out_buf = BytesIO()
-        page_count = self._backend.render_pages(pages_iter, out_buf, max_image_px=self.options.max_image_px)
-        pdf_raw = out_buf.getvalue()
-        rss_now = self._maybe_gc()
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        raw = _read_all(data)
+        hint = filename_hint or (f"memory.{fmt}" if fmt else None)
+        pdf, detected, pages = _native.convert_bytes(raw, hint, **self._kw)
         return ConversionResult(
-            input_name=filename_hint or f"memory.{resolved_fmt}",
+            input_name=filename_hint or f"memory.{detected}",
             output_path=None,
-            format=resolved_fmt,
-            backend_used=self._backend.name,
-            pages=page_count,
-            pdf_size_bytes=len(pdf_raw),
-            elapsed_ms=elapsed_ms,
-            worker_rss_mb=rss_now,
-            pdf_bytes=pdf_raw,
+            format=detected,
+            backend_used=self.backend_name,
+            pages=pages,
+            pdf_size_bytes=len(pdf),
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            worker_rss_mb=get_current_rss_mb(),
+            pdf_bytes=pdf,
         )
 
-    def _maybe_gc(self) -> float:
-        rss = get_current_rss_mb()
-        if rss > self.options.gc_threshold_rss_mb:
-            gc.collect()
-            rss = get_current_rss_mb()
-        return rss
 
-
-# Process-worker singleton for `mode="process"`
-_PROC_CONVERTER: Optional[OfficeConverter] = None
-
-
-def _process_worker_convert_file(
-    input_path: str,
-    output_path: Optional[str],
-    options: ConversionOptions,
-) -> ConversionResult:
-    global _PROC_CONVERTER
-    if _PROC_CONVERTER is None or _PROC_CONVERTER.options != options:
-        _PROC_CONVERTER = OfficeConverter(options)
-    return _PROC_CONVERTER.convert_file(input_path, output_path)
+def _process_worker_convert_file(input_path: str, output_path: Optional[str], options: ConversionOptions) -> ConversionResult:
+    return OfficeConverter(options).convert_file(input_path, output_path)
 
 
 class ConverterPool:
-    """Bounded-concurrency batch & server pool supporting `"thread"` and `"process"` modes."""
+    """Bounded batch/server pool.
+
+    mode="thread" (default): one process, all cores (the native engine releases the GIL).
+    mode="process": separate worker processes, for callers who want OS-level isolation.
+    """
 
     def __init__(
         self,
         max_workers: Optional[int] = None,
         mode: Literal["thread", "process"] = "thread",
         max_inflight: Optional[int] = None,
-        max_tasks_per_worker: int = 100,
+        max_tasks_per_worker: int = 1000,
         options: Optional[ConversionOptions] = None,
     ) -> None:
-        self.max_workers = max_workers or min(8, (os.cpu_count() or 2) * 2)
+        self.max_workers = max_workers or (os.cpu_count() or 2)
         self.mode = mode
         self.options = options or ConversionOptions()
-        self._semaphore = threading.BoundedSemaphore(max_inflight or (self.max_workers * 2))
-        self._converter = OfficeConverter(self.options) if mode == "thread" else None
+        self._semaphore = threading.BoundedSemaphore(max_inflight or self.max_workers * 2)
+        self._converter = OfficeConverter(self.options)
         self._executor: Executor
         if mode == "process":
-            # Python 3.11+ ProcessPoolExecutor supports max_tasks_per_child natively!
-            self._executor = ProcessPoolExecutor(
-                max_workers=self.max_workers,
-                max_tasks_per_child=max_tasks_per_worker,
-            )
+            self._executor = ProcessPoolExecutor(max_workers=self.max_workers, max_tasks_per_child=max_tasks_per_worker)
         else:
             self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="officelite")
 
-    def submit_file(self, input_path: str | Path, output_path: Optional[str | Path] = None):
+    def submit_file(self, input_path: PathLike, output_path: Optional[PathLike] = None) -> "Future[ConversionResult]":
         in_s = str(input_path)
         out_s = str(output_path) if output_path is not None else None
-        if self.mode == "thread":
-            assert self._converter is not None
-
-            def _task() -> ConversionResult:
-                with self._semaphore:
-                    return self._converter.convert_file(in_s, out_s)
-
-            return self._executor.submit(_task)
-        else:
+        if self.mode == "process":
             return self._executor.submit(_process_worker_convert_file, in_s, out_s, self.options)
+
+        def _task() -> ConversionResult:
+            with self._semaphore:
+                return self._converter.convert_file(in_s, out_s)
+
+        return self._executor.submit(_task)
+
+    def submit_bytes(self, data: bytes, filename_hint: Optional[str] = None) -> "Future[ConversionResult]":
+        if self.mode == "process":
+            raise ValueError("submit_bytes is only available in thread mode")
+
+        def _task() -> ConversionResult:
+            with self._semaphore:
+                return self._converter.convert_bytes(data, filename_hint)
+
+        return self._executor.submit(_task)
 
     def convert_batch(
         self,
-        jobs: Sequence[tuple[str | Path, Optional[str | Path]] | str | Path],
-    ) -> list[ConversionResult]:
-        """Convert multiple Office files concurrently while preserving input order."""
+        jobs: Sequence[Union[PathLike, tuple]],
+        return_exceptions: bool = False,
+    ) -> list:
+        """Convert many files concurrently, preserving input order.
+
+        With `return_exceptions=True` a failed file yields its exception object instead of
+        aborting the whole batch.
+        """
         futures = []
         for item in jobs:
             if isinstance(item, tuple):
                 futures.append(self.submit_file(item[0], item[1]))
             else:
                 futures.append(self.submit_file(item, None))
-        return [f.result() for f in futures]
+        results = []
+        for f in futures:
+            try:
+                results.append(f.result())
+            except Exception as exc:  # noqa: BLE001 - reported to the caller
+                if not return_exceptions:
+                    raise
+                results.append(exc)
+        return results
 
     def close(self) -> None:
         self._executor.shutdown(wait=True)
@@ -213,51 +261,41 @@ class ConverterPool:
 
 
 class AsyncConverterPool:
-    """Asyncio-native bounded pool ideal for FastAPI / Starlette / aiohttp servers."""
+    """asyncio front-end for web servers (FastAPI / Starlette / aiohttp).
+
+    `max_queue_size` bounds the number of requests admitted at once (back-pressure).
+    """
 
     def __init__(
         self,
-        max_workers: int = 4,
+        max_workers: Optional[int] = None,
         max_queue_size: int = 32,
         options: Optional[ConversionOptions] = None,
     ) -> None:
         self._converter = OfficeConverter(options)
-        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="officelite-async")
-        self._sem = asyncio.Semaphore(max_queue_size)
+        self._executor = ThreadPoolExecutor(max_workers=max_workers or (os.cpu_count() or 2), thread_name_prefix="officelite-async")
+        self._max_queue_size = max_queue_size
+        self._sem: Optional[asyncio.Semaphore] = None
 
-    async def convert_bytes(
-        self,
-        data: bytes,
-        filename_hint: Optional[str] = None,
-        fmt: Optional[OfficeFormat] = None,
-    ) -> ConversionResult:
-        async with self._sem:
+    def _semaphore(self) -> asyncio.Semaphore:
+        # Created lazily so the pool can be constructed before the event loop exists.
+        if self._sem is None:
+            self._sem = asyncio.Semaphore(self._max_queue_size)
+        return self._sem
+
+    async def convert_bytes(self, data: bytes, filename_hint: Optional[str] = None, fmt: Optional[str] = None) -> ConversionResult:
+        async with self._semaphore():
             loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(
-                self._executor,
-                self._converter.convert_bytes,
-                data,
-                filename_hint,
-                fmt,
-            )
+            return await loop.run_in_executor(self._executor, self._converter.convert_bytes, data, filename_hint, fmt)
 
-    async def convert_file(
-        self,
-        input_path: str | Path,
-        output_path: Optional[str | Path] = None,
-    ) -> ConversionResult:
-        async with self._sem:
+    async def convert_file(self, input_path: PathLike, output_path: Optional[PathLike] = None) -> ConversionResult:
+        async with self._semaphore():
             loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(
-                self._executor,
-                self._converter.convert_file,
-                input_path,
-                output_path,
-            )
+            return await loop.run_in_executor(self._executor, self._converter.convert_file, input_path, output_path)
 
-    async def convert_many(self, paths: Sequence[str | Path], output_dir: Optional[str | Path] = None) -> list[ConversionResult]:
-        tasks = []
+    async def convert_many(self, paths: Sequence[PathLike], output_dir: Optional[PathLike] = None) -> list:
         out_root = Path(output_dir) if output_dir else None
+        tasks = []
         for p in paths:
             in_p = Path(p)
             out_p = (out_root / f"{in_p.stem}.pdf") if out_root else None
