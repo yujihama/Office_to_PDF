@@ -29,7 +29,9 @@ fn main() {
     });
     p.cmds.push(Cmd::Line { x1: 320.0, y1: 130.0, x2: 540.0, y2: 170.0, stroke: Stroke::solid(blue, 2.0) });
 
-    let base = FontSpec::sized(11.0);
+    // `OL_FAMILY=Inter` renders the styled-text line with a specific family (e.g. to test CFF fonts).
+    let family = std::env::var("OL_FAMILY").map(|f| ctx.family(&f)).unwrap_or_default();
+    let base = FontSpec { latin: family, ..FontSpec::sized(11.0) };
     let mk = |t: &str, f: FontSpec| TextSpan::new(t, f);
     let para = Paragraph {
         spans: vec![
