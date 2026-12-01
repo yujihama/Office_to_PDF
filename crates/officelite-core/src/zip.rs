@@ -164,8 +164,8 @@ impl<'a> Zip<'a> {
         let out = match e.method {
             0 => raw.to_vec(),
             8 => {
-                let limit = (self.max_entry_size.min(self.budget.get())) as usize;
-                miniz_oxide::inflate::decompress_to_vec_with_limit(raw, limit).ok()?
+                let limit = self.max_entry_size.min(self.budget.get()).min(usize::MAX as u64) as usize;
+                crate::flate::inflate_raw(raw, e.size.min(usize::MAX as u64) as usize, limit)?
             }
             _ => return None,
         };

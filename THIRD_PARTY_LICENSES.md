@@ -10,6 +10,8 @@ Every crate is usable under the MIT licence or the Apache License 2.0.
 | :-- | :-- | :-- | :-- |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | https://github.com/oyvindln/adler2 |
 | libc | 0.2.191 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
+| libdeflate-sys | 1.26.1 | Apache-2.0 | https://github.com/libdeflater/libdeflater |
+| libdeflater | 1.26.1 | Apache-2.0 | https://github.com/libdeflater/libdeflater |
 | memchr | 2.8.3 | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
 | memmap2 | 0.9.12 | MIT OR Apache-2.0 | https://github.com/RazrFalcon/memmap2-rs |
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |

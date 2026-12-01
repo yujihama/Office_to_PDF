@@ -8,11 +8,11 @@
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use miniz_oxide::deflate::core::{compress, create_comp_flags_from_zip_params, CompressorOxide, TDEFLFlush, TDEFLStatus};
 use rustc_hash::FxHashMap;
 use subsetter::GlyphRemapper;
 
 use crate::chart;
+use crate::flate::Deflater;
 use crate::fonts::{FontCtx, LoadedFace};
 use crate::image::{smask_decode_parms, to_pdf_image, ImageSource};
 use crate::ir::{Cmd, Color, Dash, Page, PathSeg, Stroke, TextBox, A4_H, A4_W};
@@ -56,7 +56,7 @@ pub struct PdfWriter<W: Write> {
     err: Option<io::Error>,
     /// Deflate state reused for every stream (allocating it per page would cost more than
     /// compressing a small page).
-    deflater: Box<CompressorOxide>,
+    deflater: Deflater,
     zbuf: Vec<u8>,
 }
 
@@ -169,7 +169,7 @@ impl<W: Write> PdfWriter<W> {
             images: FxHashMap::default(),
             image_objs: Vec::new(),
             gstates: Vec::new(),
-            deflater: Box::new(CompressorOxide::new(create_comp_flags_from_zip_params(opts.compress_level.clamp(1, 9) as i32, 1, 0))),
+            deflater: Deflater::new(opts.compress_level),
             zbuf: Vec::new(),
             opts,
             err: None,
@@ -221,31 +221,7 @@ impl<W: Write> PdfWriter<W> {
         }
         // zlib-compress into the reusable buffer.
         let mut out = std::mem::take(&mut self.zbuf);
-        out.clear();
-        out.resize((data.len() / 3).max(256), 0);
-        self.deflater.reset();
-        let (mut input, mut pos) = (data, 0usize);
-        loop {
-            let (status, n_in, n_out) = compress(&mut self.deflater, input, &mut out[pos..], TDEFLFlush::Finish);
-            pos += n_out;
-            match status {
-                TDEFLStatus::Done => break,
-                TDEFLStatus::Okay => {
-                    input = &input[n_in.min(input.len())..];
-                    if out.len() - pos < 64 {
-                        let grow = out.len().max(256);
-                        out.resize(out.len() + grow, 0);
-                    }
-                }
-                _ => {
-                    // Cannot happen with valid parameters; fall back to an uncompressed stream.
-                    self.zbuf = out;
-                    self.write_stream(id, dict, data);
-                    return;
-                }
-            }
-        }
-        out.truncate(pos);
+        self.deflater.compress_zlib(data, &mut out);
         let d = format!("{} /Filter /FlateDecode", dict);
         self.write_stream(id, &d, &out);
         self.zbuf = out;

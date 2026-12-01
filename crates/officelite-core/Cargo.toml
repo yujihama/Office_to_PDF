@@ -5,8 +5,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["libdeflate"]
+# Use libdeflate (C, MIT) for compression: ~2x faster than the pure-Rust fallback, needs a C compiler to build.
+libdeflate = ["dep:libdeflater"]
+
 [dependencies]
 # Every dependency is MIT and/or Apache-2.0 licensed (see THIRD_PARTY_LICENSES.md).
+libdeflater = { version = "1.26", optional = true }
 roxmltree = "0.21"
 quick-xml = "0.42"
 miniz_oxide = "0.9"

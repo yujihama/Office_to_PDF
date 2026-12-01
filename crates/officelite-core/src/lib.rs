@@ -12,6 +12,7 @@
 
 pub mod chart;
 pub mod docx;
+pub mod flate;
 pub mod fonts;
 pub mod formula;
 pub mod image;

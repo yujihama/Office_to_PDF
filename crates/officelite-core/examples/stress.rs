@@ -7,9 +7,7 @@ use officelite_core::fonts::{FontCtx, FontSystem};
 use officelite_core::ir::*;
 use officelite_core::pdf::{PdfOptions, PdfWriter};
 
-fn main() {
-    let cells: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(72_000);
-    let level: u8 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(3);
+fn run_once(cells: usize, level: u8) -> (f64, f64, usize, usize) {
     let t0 = Instant::now();
     let mut ctx = FontCtx::new(FontSystem::global());
     let t_fonts = t0.elapsed();
@@ -44,16 +42,21 @@ fn main() {
     let tf = Instant::now();
     pdf.finish().unwrap();
     let finish = tf.elapsed();
-    println!(
-        "{} cells, {} pages, level {}: fonts {:.2} ms, build IR {:.2} ms, render pages {:.2} ms, finish (fonts) {:.2} ms, total {:.2} ms, pdf {:.1} KiB",
-        cells,
-        pages,
-        level,
-        t_fonts.as_secs_f64() * 1e3,
-        build.as_secs_f64() * 1e3,
-        render.as_secs_f64() * 1e3,
-        finish.as_secs_f64() * 1e3,
-        t0.elapsed().as_secs_f64() * 1e3,
-        out.len() as f64 / 1024.0
-    );
+    let _ = (t_fonts, build, finish);
+    (render.as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3, pages, out.len())
+}
+
+fn main() {
+    let cells: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(72_000);
+    let level: u8 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(3);
+    let repeat: usize = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(1);
+    // Best of N: the minimum is the least disturbed measurement on a shared machine.
+    let mut best = (f64::MAX, f64::MAX, 0, 0);
+    for _ in 0..repeat {
+        let r = run_once(cells, level);
+        if r.1 < best.1 {
+            best = r;
+        }
+    }
+    println!("{} cells, {} pages, level {}: render pages {:.2} ms, total {:.2} ms, pdf {:.1} KiB (best of {})", cells, best.2, level, best.0, best.1, best.3 as f64 / 1024.0, repeat);
 }

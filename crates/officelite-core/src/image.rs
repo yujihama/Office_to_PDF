@@ -6,8 +6,7 @@
 //! * BMP / GIF -> decoded with small built-in decoders.
 //! * EMF / WMF / TIFF and anything else -> reported as unsupported (drawn as a placeholder).
 
-use miniz_oxide::deflate::compress_to_vec_zlib;
-use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
+use crate::flate::{compress_zlib as compress_to_vec_zlib, inflate_zlib};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ImageKind {
@@ -290,7 +289,7 @@ fn png_to_pdf(d: &[u8], level: u8) -> Option<PdfImage> {
     let row_bytes = (w * bits_pp).div_ceil(8);
     let raw = if p.interlace == 0 {
         let expected = (row_bytes + 1).checked_mul(h)?;
-        let mut raw = decompress_to_vec_zlib_with_limit(&p.idat, expected.checked_add(64)?).ok()?;
+        let mut raw = inflate_zlib(&p.idat, expected, expected.checked_add(64)?)?;
         if raw.len() < expected {
             return None;
         }
@@ -454,7 +453,7 @@ fn png_deinterlace(p: &Png, bits_pp: usize, bpp: usize, row_bytes: usize) -> Opt
             total += (pw * bpp + 1) * ph;
         }
     }
-    let mut data = decompress_to_vec_zlib_with_limit(&p.idat, total + 64).ok()?;
+    let mut data = inflate_zlib(&p.idat, total, total + 64)?;
     if data.len() < total {
         return None;
     }
