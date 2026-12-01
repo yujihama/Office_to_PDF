@@ -8,7 +8,7 @@
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use miniz_oxide::deflate::compress_to_vec_zlib;
+use miniz_oxide::deflate::core::{compress, create_comp_flags_from_zip_params, CompressorOxide, TDEFLFlush, TDEFLStatus};
 use rustc_hash::FxHashMap;
 use subsetter::GlyphRemapper;
 
@@ -54,6 +54,10 @@ pub struct PdfWriter<W: Write> {
     gstates: Vec<(u16, u16)>,
     opts: PdfOptions,
     err: Option<io::Error>,
+    /// Deflate state reused for every stream (allocating it per page would cost more than
+    /// compressing a small page).
+    deflater: Box<CompressorOxide>,
+    zbuf: Vec<u8>,
 }
 
 const CATALOG: u32 = 1;
@@ -67,35 +71,51 @@ fn put_num(buf: &mut Vec<u8>, v: f32, decimals: u32) {
         buf.push(b'0');
         return;
     }
-    let scale = 10i64.pow(decimals);
-    let mut n = (v as f64 * scale as f64).round() as i64;
-    if n < 0 {
-        buf.push(b'-');
-        n = -n;
+    const POW: [f32; 6] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0];
+    let decimals = decimals.min(5) as usize;
+    let scaled = (v.abs() * POW[decimals]).round();
+    if scaled >= 4.0e9 {
+        // Out of the fast path's range (never happens for page coordinates).
+        buf.extend_from_slice(format!("{:.*}", decimals, v).as_bytes());
+        return;
     }
-    let int = n / scale;
-    let mut frac = n % scale;
-    let mut tmp = [0u8; 20];
+    let mut n = scaled as u32;
+    if n == 0 {
+        buf.push(b'0');
+        return;
+    }
+    // Digits are produced right to left into a small stack buffer.
+    let mut tmp = [0u8; 16];
     let mut i = tmp.len();
-    let mut x = int;
+    let mut frac_left = decimals;
+    let mut seen_nonzero = false;
+    while frac_left > 0 {
+        let d = (n % 10) as u8;
+        n /= 10;
+        frac_left -= 1;
+        if d != 0 || seen_nonzero {
+            seen_nonzero = true;
+            i -= 1;
+            tmp[i] = b'0' + d;
+        }
+    }
+    if seen_nonzero {
+        i -= 1;
+        tmp[i] = b'.';
+    }
     loop {
         i -= 1;
-        tmp[i] = b'0' + (x % 10) as u8;
-        x /= 10;
-        if x == 0 {
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
             break;
         }
     }
-    buf.extend_from_slice(&tmp[i..]);
-    if frac != 0 {
-        buf.push(b'.');
-        let mut div = scale / 10;
-        while frac != 0 && div != 0 {
-            buf.push(b'0' + (frac / div) as u8);
-            frac %= div;
-            div /= 10;
-        }
+    if v < 0.0 {
+        i -= 1;
+        tmp[i] = b'-';
     }
+    buf.extend_from_slice(&tmp[i..]);
 }
 
 fn put(buf: &mut Vec<u8>, v: f32) {
@@ -149,6 +169,8 @@ impl<W: Write> PdfWriter<W> {
             images: FxHashMap::default(),
             image_objs: Vec::new(),
             gstates: Vec::new(),
+            deflater: Box::new(CompressorOxide::new(create_comp_flags_from_zip_params(opts.compress_level.clamp(1, 9) as i32, 1, 0))),
+            zbuf: Vec::new(),
             opts,
             err: None,
         };
@@ -195,11 +217,38 @@ impl<W: Write> PdfWriter<W> {
     fn write_flate_stream(&mut self, id: u32, dict: &str, data: &[u8]) {
         if self.opts.compress_level == 0 {
             self.write_stream(id, dict, data);
-        } else {
-            let z = compress_to_vec_zlib(data, self.opts.compress_level.min(9));
-            let d = format!("{} /Filter /FlateDecode", dict);
-            self.write_stream(id, &d, &z);
+            return;
         }
+        // zlib-compress into the reusable buffer.
+        let mut out = std::mem::take(&mut self.zbuf);
+        out.clear();
+        out.resize((data.len() / 3).max(256), 0);
+        self.deflater.reset();
+        let (mut input, mut pos) = (data, 0usize);
+        loop {
+            let (status, n_in, n_out) = compress(&mut self.deflater, input, &mut out[pos..], TDEFLFlush::Finish);
+            pos += n_out;
+            match status {
+                TDEFLStatus::Done => break,
+                TDEFLStatus::Okay => {
+                    input = &input[n_in.min(input.len())..];
+                    if out.len() - pos < 64 {
+                        let grow = out.len().max(256);
+                        out.resize(out.len() + grow, 0);
+                    }
+                }
+                _ => {
+                    // Cannot happen with valid parameters; fall back to an uncompressed stream.
+                    self.zbuf = out;
+                    self.write_stream(id, dict, data);
+                    return;
+                }
+            }
+        }
+        out.truncate(pos);
+        let d = format!("{} /Filter /FlateDecode", dict);
+        self.write_stream(id, &d, &out);
+        self.zbuf = out;
     }
 
     fn font_index(&mut self, face: &Arc<LoadedFace>) -> usize {
@@ -809,19 +858,28 @@ impl<'a, W: Write> Canvas<'a, W> {
 
     fn text_box(&mut self, tb: &TextBox) {
         let Some(layout) = layout_textbox(self.ctx, tb) else { return };
-        if tb.clip {
+        // Clipping costs a save/restore pair (and resets the cached graphics state), so only clip
+        // when some text actually sticks out of the box.
+        let clip = tb.clip && {
+            let top = layout.paras.first().map(|(y, _)| *y).unwrap_or(0.0);
+            let bottom = layout.paras.last().map(|(y, l)| *y + l.height).unwrap_or(0.0);
+            top < -0.01
+                || bottom > tb.h + 0.01
+                || layout.paras.iter().any(|(_, l)| l.lines.iter().any(|ln| ln.runs.iter().any(|r| r.x < -0.01 || r.x + r.width > tb.w + 0.01)))
+        };
+        if clip {
             self.save();
             self.rect_path(tb.x, tb.y, tb.w.max(0.0), tb.h.max(0.0), 0.0);
             self.op(b"W n");
         }
         let bottom = tb.y + tb.h;
         for (yoff, para) in &layout.paras {
-            if tb.clip && tb.y + yoff > bottom {
+            if clip && tb.y + yoff > bottom {
                 break;
             }
             self.para(tb.x, tb.y + yoff, para);
         }
-        if tb.clip {
+        if clip {
             self.restore();
         }
     }

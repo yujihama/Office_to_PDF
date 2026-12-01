@@ -14,11 +14,37 @@ const KINSOKU_NO_START: &str = "、。，．・：；？！゛゜´｀¨＾￣�
 /// Characters that must not end a line (opening brackets, currency prefixes).
 const KINSOKU_NO_END: &str = "（〔［｛〈《「『【‘“$([{£¥'\"‹〘〖〝﹙﹛＄￡￥";
 
-fn no_start(ch: char) -> bool {
-    KINSOKU_NO_START.contains(ch)
+/// Bit set over the Basic Multilingual Plane, built once from the two strings above.
+struct CharSet([u64; 1024]);
+
+impl CharSet {
+    fn new(chars: &str) -> CharSet {
+        let mut bits = [0u64; 1024];
+        for ch in chars.chars() {
+            let cp = ch as usize;
+            if cp < 0x10000 {
+                bits[cp >> 6] |= 1 << (cp & 63);
+            }
+        }
+        CharSet(bits)
+    }
+    #[inline]
+    fn contains(&self, ch: char) -> bool {
+        let cp = ch as usize;
+        cp < 0x10000 && self.0[cp >> 6] & (1 << (cp & 63)) != 0
+    }
 }
+
+static NO_START: std::sync::OnceLock<CharSet> = std::sync::OnceLock::new();
+static NO_END: std::sync::OnceLock<CharSet> = std::sync::OnceLock::new();
+
+#[inline]
+fn no_start(ch: char) -> bool {
+    NO_START.get_or_init(|| CharSet::new(KINSOKU_NO_START)).contains(ch)
+}
+#[inline]
 fn no_end(ch: char) -> bool {
-    KINSOKU_NO_END.contains(ch)
+    NO_END.get_or_init(|| CharSet::new(KINSOKU_NO_END)).contains(ch)
 }
 
 /// East Asian wide characters: a line may break before/after any of them.
@@ -127,7 +153,7 @@ enum Kind {
 }
 
 #[derive(Clone, Copy)]
-struct Item {
+pub(crate) struct Item {
     ch: char,
     gid: u16,
     slot: u8,
@@ -146,8 +172,9 @@ struct SpanInfo {
 pub fn layout_paragraph(ctx: &mut FontCtx, para: &Paragraph, width: f32, scale: f32, wrap: bool) -> ParaLayout {
     // 1. characters -> glyphs
     let mut spans: Vec<SpanInfo> = Vec::with_capacity(para.spans.len());
-    let total_chars: usize = para.spans.iter().map(|s| s.text.len()).sum();
-    let mut items: Vec<Item> = Vec::with_capacity(total_chars);
+    // The item buffer is recycled between paragraphs (one allocation per document, not per cell).
+    let mut items: Vec<Item> = std::mem::take(&mut ctx.scratch_items);
+    items.clear();
     for (si, sp) in para.spans.iter().enumerate() {
         let rf = ctx.resolve(&sp.font);
         let size = effective_size(&sp.font) * scale;
@@ -423,6 +450,8 @@ pub fn layout_paragraph(ctx: &mut FontCtx, para: &Paragraph, width: f32, scale: 
         flush(&items, line_start..n, true, first_line, &mut lines);
     }
     let height = lines.iter().map(|l| l.height).sum();
+    drop(flush);
+    ctx.scratch_items = items;
     ParaLayout { lines, height }
 }
 

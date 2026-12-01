@@ -760,11 +760,13 @@ pub struct FontCtx {
     cache: FxHashMap<u64, u32>,
     resolved: Vec<Arc<ResolvedFont>>,
     last: Option<(u64, u32)>,
+    /// Scratch buffer recycled by the paragraph layout.
+    pub(crate) scratch_items: Vec<crate::text::Item>,
 }
 
 impl FontCtx {
     pub fn new(sys: Arc<FontSystem>) -> FontCtx {
-        FontCtx { sys, names: vec![String::new()], name_ids: FxHashMap::default(), cache: FxHashMap::default(), resolved: Vec::new(), last: None }
+        FontCtx { sys, names: vec![String::new()], name_ids: FxHashMap::default(), cache: FxHashMap::default(), resolved: Vec::new(), last: None, scratch_items: Vec::new() }
     }
 
     /// Intern a font family name. Empty names map to `FamilyId(0)` ("unspecified").
