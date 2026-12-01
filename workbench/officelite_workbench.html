@@ -21,6 +21,12 @@
   </style>
 </head>
 <body class="bg-slate-50 text-slate-900 min-h-screen flex flex-col">
+  <!-- Notice added in v0.2 -->
+  <div class="bg-amber-100 border-b border-amber-300 text-amber-900 text-xs px-4 py-2 text-center">
+    このページは v0.1 時代の「ブラウザ内だけで動く試作デモ」です。表示される速度・メモリの数値は当時の想定値で、
+    現在の変換エンジン（Rust製・v0.2）の実測値ではありません。実際の変換と実測は <code>server.py</code> と
+    <code>benchmarks/benchmark_vs_libreoffice.py</code>、数値は README をご覧ください。
+  </div>
   <!-- Top Header & Navigation -->
   <header class="bg-slate-900 text-white border-b border-slate-800 sticky top-0 z-30">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">

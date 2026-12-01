@@ -11,7 +11,6 @@ from concurrent.futures import Executor, Future, ProcessPoolExecutor, ThreadPool
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
-import resource
 import sys
 import threading
 import time
@@ -39,6 +38,11 @@ def get_current_rss_mb() -> float:
                         return int(line.split()[1]) / 1024.0
         except Exception:
             pass
+    try:
+        import resource  # not available on Windows
+    except ImportError:
+        return 0.0
+    # Note: outside Linux this is the *peak* RSS, the closest portable figure.
     usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     if sys.platform == "darwin":
         return usage / (1024.0 * 1024.0)
@@ -198,7 +202,8 @@ class ConverterPool:
         self._converter = OfficeConverter(self.options)
         self._executor: Executor
         if mode == "process":
-            self._executor = ProcessPoolExecutor(max_workers=self.max_workers, max_tasks_per_child=max_tasks_per_worker)
+            kwargs = {"max_tasks_per_child": max_tasks_per_worker} if sys.version_info >= (3, 11) else {}
+            self._executor = ProcessPoolExecutor(max_workers=self.max_workers, **kwargs)
         else:
             self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="officelite")
 
