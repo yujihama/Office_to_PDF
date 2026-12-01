@@ -99,8 +99,18 @@ pub fn decompose(chart: &Chart) -> Vec<Cmd> {
     let k = scale(chart);
     let mut cur_y = y + 4.0;
     if let Some(title) = &chart.title {
-        cmds.push(label(chart, x + 8.0, cur_y, (w - 16.0) / k.max(1.0), 20.0, title, 11.2, false, TEXT, HAlign::Center, VAlign::Top));
-        cur_y += 22.0 * k;
+        // Titles wrap inside the chart frame (Office does the same); the number of lines is estimated
+        // from the character widths because chart lowering has no access to font metrics.
+        let size = 11.2 * k;
+        let avail = (w - 16.0).max(20.0);
+        let est: f32 = title.chars().map(|c| if c.is_ascii() { 0.55 } else if crate::text::is_cjk(c) { 1.0 } else { 0.6 }).sum::<f32>() * size;
+        let lines = (est / avail).ceil().clamp(1.0, 3.0);
+        let line_h = size * 1.3;
+        let mut tb = TextBox::new(x + 8.0, cur_y, avail, line_h * lines + 2.0, vec![Paragraph::simple(title.as_str(), FontSpec { size, bold: false, color: TEXT, ..chart.font }, HAlign::Center)]);
+        tb.valign = VAlign::Top;
+        tb.wrap = true;
+        cmds.push(Cmd::TextBox(Box::new(tb)));
+        cur_y += line_h * lines + 4.0 * k;
     }
 
     // Legend
