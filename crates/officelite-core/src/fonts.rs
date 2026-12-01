@@ -5,6 +5,7 @@
 //! every conversion; all lookups after initialisation are lock-free.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rustc_hash::FxHashMap;
@@ -22,6 +23,8 @@ struct FaceEntry {
     /// Bit `b` set = the face has a glyph for the probe character of script bucket `b`.
     coverage: u64,
 }
+
+const UNKNOWN: u32 = u32::MAX;
 
 /// A loaded font face with O(1) character -> (glyph, advance) lookup.
 pub struct LoadedFace {
@@ -45,7 +48,10 @@ pub struct LoadedFace {
     pub ps_name: String,
     pub underline_pos: f32,
     pub underline_thick: f32,
-    pages: Box<[OnceLock<Box<[(u16, u16); 256]>>]>,
+    /// Character -> (glyph, advance) cache: 256 pages of 256 entries, filled on first use of each
+    /// character (`UNKNOWN` = not looked up yet). Shared by all threads; races are harmless because
+    /// every thread computes the same value.
+    pages: Box<[OnceLock<Box<[AtomicU32]>>]>,
     /// Shaping engine view of the face, created on first use (complex scripts only).
     shaper: OnceLock<Option<rustybuzz::Face<'static>>>,
 }
@@ -56,8 +62,15 @@ impl LoadedFace {
     pub fn glyph(&self, ch: char) -> (u16, u16) {
         let cp = ch as u32;
         if cp < 0x10000 {
-            let page = self.pages[(cp >> 8) as usize].get_or_init(|| self.build_page(cp >> 8));
-            page[(cp & 0xFF) as usize]
+            let page = self.pages[(cp >> 8) as usize].get_or_init(|| (0..256).map(|_| AtomicU32::new(UNKNOWN)).collect());
+            let slot = &page[(cp & 0xFF) as usize];
+            let v = slot.load(Ordering::Relaxed);
+            if v != UNKNOWN {
+                return ((v >> 16) as u16, v as u16);
+            }
+            let (g, a) = self.lookup_slow(ch);
+            slot.store(((g as u32) << 16) | a as u32, Ordering::Relaxed);
+            (g, a)
         } else {
             self.lookup_slow(ch)
         }
@@ -68,16 +81,6 @@ impl LoadedFace {
             Some(g) => (g.0, self.face.glyph_hor_advance(g).unwrap_or(0)),
             None => (0, 0),
         }
-    }
-
-    fn build_page(&self, page: u32) -> Box<[(u16, u16); 256]> {
-        let mut out = Box::new([(0u16, 0u16); 256]);
-        for i in 0..256u32 {
-            if let Some(ch) = char::from_u32((page << 8) | i) {
-                out[i as usize] = self.lookup_slow(ch);
-            }
-        }
-        out
     }
 
     /// Advance of a glyph id in font units.
