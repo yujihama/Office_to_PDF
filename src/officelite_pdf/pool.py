@@ -60,6 +60,10 @@ class ConversionOptions:
     font_dirs        Extra font directories / font files searched before the system fonts.
     language         Glyph style for Chinese characters shared by Chinese, Japanese and Korean:
                      "ja", "zh-CN", "zh-TW" or "ko". None = detect from the document.
+    output_format    "pdf" (default), "png" or "jpeg": images are produced one per page.
+    dpi              Image resolution (dots per inch), default 150.
+    jpeg_quality     JPEG quality 1-100, default 90.
+    image_threads    Threads that encode pages in parallel (0 = CPU cores).
 
     `backend`, `max_image_px`, `custom_ttf_path` and `gc_threshold_rss_mb` exist for
     compatibility with version 0.1. `custom_ttf_path` is treated as an extra font file;
@@ -74,9 +78,17 @@ class ConversionOptions:
     max_pages: int = 0
     font_dirs: tuple = field(default_factory=tuple)
     language: Optional[str] = None
+    output_format: str = "pdf"
+    dpi: float = 150.0
+    jpeg_quality: int = 90
+    image_threads: int = 0
     max_image_px: int = 0
     custom_ttf_path: Optional[str] = None
     gc_threshold_rss_mb: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.output_format.lower() not in ("pdf", "png", "jpg", "jpeg"):
+            raise ValueError(f"unknown output_format {self.output_format!r} (use 'pdf', 'png' or 'jpeg')")
 
     def _native_kwargs(self) -> dict:
         dirs = [str(d) for d in self.font_dirs]
@@ -91,6 +103,24 @@ class ConversionOptions:
             "language": self.language,
         }
 
+    @property
+    def is_image(self) -> bool:
+        return self.output_format.lower() in ("png", "jpg", "jpeg")
+
+    @property
+    def image_extension(self) -> str:
+        return ".png" if self.output_format.lower() == "png" else ".jpg"
+
+    def _image_kwargs(self) -> dict:
+        kw = self._native_kwargs()
+        kw.update(
+            image_format=self.output_format.lower(),
+            dpi=float(self.dpi),
+            jpeg_quality=int(self.jpeg_quality),
+            threads=int(self.image_threads),
+        )
+        return kw
+
 
 @dataclass(frozen=True)
 class ConversionResult:
@@ -103,6 +133,9 @@ class ConversionResult:
     elapsed_ms: float
     worker_rss_mb: float
     pdf_bytes: Optional[bytes] = None
+    # Image output: one entry per page (paths for files, bytes for in-memory conversion).
+    output_paths: tuple = ()
+    images: Optional[list] = None
 
 
 def detect_office_format(source: Union[PathLike, bytes, BinaryIO], filename_hint: Optional[str] = None) -> str:
@@ -142,8 +175,27 @@ class OfficeConverter:
         self._kw = self.options._native_kwargs()
 
     def convert_file(self, input_path: PathLike, output_path: Optional[PathLike] = None) -> ConversionResult:
+        """Convert a file. For image output, `output_path` is the base name: pages are written as
+        `<base>-1.png`, `<base>-2.png`, ... (an extension on `output_path` is ignored)."""
         t0 = time.perf_counter()
         in_p = Path(input_path)
+        if self.options.is_image:
+            base = Path(output_path) if output_path is not None else in_p.with_suffix("")
+            if base.suffix.lower() in (".pdf", ".png", ".jpg", ".jpeg"):
+                base = base.with_suffix("")
+            fmt, pages, size, paths = _native.convert_file_to_images(in_p, base, **self.options._image_kwargs())
+            paths = tuple(str(p) for p in paths)
+            return ConversionResult(
+                input_name=in_p.name,
+                output_path=paths[0] if paths else None,
+                format=fmt,
+                backend_used=self.backend_name,
+                pages=pages,
+                pdf_size_bytes=size,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                worker_rss_mb=get_current_rss_mb(),
+                output_paths=paths,
+            )
         out_p = Path(output_path) if output_path is not None else in_p.with_suffix(".pdf")
         fmt, pages, size = _native.convert_file(in_p, out_p, **self._kw)
         return ConversionResult(
@@ -166,6 +218,19 @@ class OfficeConverter:
         t0 = time.perf_counter()
         raw = _read_all(data)
         hint = filename_hint or (f"memory.{fmt}" if fmt else None)
+        if self.options.is_image:
+            images, detected, pages = _native.convert_bytes_to_images(raw, hint, **self.options._image_kwargs())
+            return ConversionResult(
+                input_name=filename_hint or f"memory.{detected}",
+                output_path=None,
+                format=detected,
+                backend_used=self.backend_name,
+                pages=pages,
+                pdf_size_bytes=sum(len(i) for i in images),
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                worker_rss_mb=get_current_rss_mb(),
+                images=list(images),
+            )
         pdf, detected, pages = _native.convert_bytes(raw, hint, **self._kw)
         return ConversionResult(
             input_name=filename_hint or f"memory.{detected}",
@@ -202,6 +267,11 @@ class ConverterPool:
         self.max_workers = max_workers or (os.cpu_count() or 2)
         self.mode = mode
         self.options = options or ConversionOptions()
+        if self.options.is_image and self.options.image_threads == 0 and self.max_workers > 1:
+            # Files already run in parallel: do not also fan out every file's page encoding.
+            from dataclasses import replace
+
+            self.options = replace(self.options, image_threads=1)
         self._semaphore = threading.BoundedSemaphore(max_inflight or self.max_workers * 2)
         self._converter = OfficeConverter(self.options)
         self._executor: Executor

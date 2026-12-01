@@ -75,6 +75,64 @@ impl ImageSource {
     }
 }
 
+/// Fully decoded image: premultiplied RGBA, 8 bits per channel.
+pub struct Rgba {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+/// Decode any supported image to premultiplied RGBA (used for image output; PDF output never decodes).
+/// Images larger than `max_pixels` are rejected.
+pub fn decode_rgba(src: &ImageSource, max_pixels: u64) -> Option<Rgba> {
+    if src.kind == ImageKind::Unsupported || (src.width as u64) * (src.height as u64) > max_pixels {
+        return None;
+    }
+    let premul = |w: u32, h: u32, color: &[u8], ch: usize, alpha: Option<&[u8]>| -> Rgba {
+        let n = (w * h) as usize;
+        let mut data = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            let (r, g, b) = if ch == 1 { (color[i], color[i], color[i]) } else { (color[i * 3], color[i * 3 + 1], color[i * 3 + 2]) };
+            let a = alpha.map(|a| a[i]).unwrap_or(255);
+            if a == 255 {
+                data.extend_from_slice(&[r, g, b, 255]);
+            } else {
+                let m = |c: u8| ((c as u16 * a as u16 + 127) / 255) as u8;
+                data.extend_from_slice(&[m(r), m(g), m(b), a]);
+            }
+        }
+        Rgba { width: w, height: h, data }
+    };
+    match src.kind {
+        ImageKind::Jpeg => {
+            use zune_jpeg::zune_core::colorspace::ColorSpace;
+            use zune_jpeg::zune_core::options::DecoderOptions;
+            let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB).set_max_width(1 << 15).set_max_height(1 << 15);
+            let mut dec = zune_jpeg::JpegDecoder::new_with_options(src.data.as_slice(), opts);
+            let pixels = dec.decode().ok()?;
+            let (w, h) = dec.dimensions().map(|(w, h)| (w as u32, h as u32))?;
+            if pixels.len() < (w * h * 3) as usize {
+                return None;
+            }
+            Some(premul(w, h, &pixels, 3, None))
+        }
+        ImageKind::Png => {
+            let p = png_parse(&src.data, true)?;
+            let (color, ch, alpha) = png_decode_samples(&p)?;
+            Some(premul(p.width, p.height, &color, ch, Some(&alpha)))
+        }
+        ImageKind::Bmp => {
+            let (w, h, rgb) = decode_bmp(&src.data)?;
+            Some(premul(w, h, &rgb, 3, None))
+        }
+        ImageKind::Gif => {
+            let (w, h, rgb, alpha) = decode_gif(&src.data)?;
+            Some(premul(w, h, &rgb, 3, alpha.as_deref()))
+        }
+        ImageKind::Unsupported => None,
+    }
+}
+
 /// An image stream ready to be written as a PDF XObject.
 pub struct PdfImage {
     pub width: u32,
@@ -254,35 +312,9 @@ fn png_channels(color_type: u8) -> Option<usize> {
     })
 }
 
-fn png_to_pdf(d: &[u8], level: u8) -> Option<PdfImage> {
-    let p = png_parse(d, true)?;
+/// Decode a parsed PNG to 8-bit samples: (colour samples, channels (1 or 3), alpha per pixel).
+fn png_decode_samples(p: &Png) -> Option<(Vec<u8>, usize, Vec<u8>)> {
     let channels = png_channels(p.color_type)?;
-    if p.idat.is_empty() || !matches!(p.depth, 1 | 2 | 4 | 8 | 16) {
-        return None;
-    }
-    // Fast path: no alpha, not interlaced -> reuse the PNG's own compressed stream.
-    if p.interlace == 0 && matches!(p.color_type, 0 | 2 | 3) && p.trns.is_none() {
-        let (colorspace, colors) = match p.color_type {
-            0 => ("/DeviceGray".to_string(), 1),
-            2 => ("/DeviceRGB".to_string(), 3),
-            _ => {
-                if p.palette.len() < 3 {
-                    return None;
-                }
-                let n = (p.palette.len() / 3).min(256);
-                let mut cs = format!("[/Indexed /DeviceRGB {} <", n - 1);
-                for b in &p.palette[..n * 3] {
-                    cs.push_str(&format!("{:02X}", b));
-                }
-                cs.push_str(">]");
-                (cs, 1)
-            }
-        };
-        let extra = format!("/DecodeParms << /Predictor 15 /Colors {} /BitsPerComponent {} /Columns {} >>", colors, p.depth, p.width);
-        return Some(PdfImage { width: p.width, height: p.height, colorspace, bits: p.depth, filter: "/FlateDecode", extra, data: p.idat, smask: None });
-    }
-
-    // Slow path: decode to 8-bit samples.
     let (w, h) = (p.width as usize, p.height as usize);
     let bits_pp = channels * p.depth as usize;
     let bpp = bits_pp.div_ceil(8);
@@ -358,6 +390,40 @@ fn png_to_pdf(d: &[u8], level: u8) -> Option<PdfImage> {
             }
         }
     }
+    Some((color, out_ch, alpha))
+}
+
+fn png_to_pdf(d: &[u8], level: u8) -> Option<PdfImage> {
+    let p = png_parse(d, true)?;
+    png_channels(p.color_type)?;
+    if p.idat.is_empty() || !matches!(p.depth, 1 | 2 | 4 | 8 | 16) {
+        return None;
+    }
+    // Fast path: no alpha, not interlaced -> reuse the PNG's own compressed stream.
+    if p.interlace == 0 && matches!(p.color_type, 0 | 2 | 3) && p.trns.is_none() {
+        let (colorspace, colors) = match p.color_type {
+            0 => ("/DeviceGray".to_string(), 1),
+            2 => ("/DeviceRGB".to_string(), 3),
+            _ => {
+                if p.palette.len() < 3 {
+                    return None;
+                }
+                let n = (p.palette.len() / 3).min(256);
+                let mut cs = format!("[/Indexed /DeviceRGB {} <", n - 1);
+                for b in &p.palette[..n * 3] {
+                    cs.push_str(&format!("{:02X}", b));
+                }
+                cs.push_str(">]");
+                (cs, 1)
+            }
+        };
+        let extra = format!("/DecodeParms << /Predictor 15 /Colors {} /BitsPerComponent {} /Columns {} >>", colors, p.depth, p.width);
+        return Some(PdfImage { width: p.width, height: p.height, colorspace, bits: p.depth, filter: "/FlateDecode", extra, data: p.idat, smask: None });
+    }
+
+    // Slow path: decode to 8-bit samples.
+    let w = p.width as usize;
+    let (color, out_ch, alpha) = png_decode_samples(&p)?;
     let opaque = alpha.iter().all(|a| *a == 255);
     let mut img = raw_to_pdf(p.width, p.height, &color, out_ch, level);
     if !opaque {

@@ -60,6 +60,9 @@ def main(argv: list | None = None) -> int:
     parser.add_argument("--fit-width", action="store_true", help="Shrink wide spreadsheets to one page width.")
     parser.add_argument("--max-pages", type=int, default=0, help="Stop after N pages per document.")
     parser.add_argument("--font-dir", action="append", default=[], help="Additional font directory (repeatable).")
+    parser.add_argument("-f", "--format", default="pdf", choices=["pdf", "png", "jpeg", "jpg"], help="Output format; images are written one per page as <name>-1.png, ...")
+    parser.add_argument("--dpi", type=float, default=150.0, help="Image resolution (default 150).")
+    parser.add_argument("--quality", type=int, default=90, help="JPEG quality 1-100 (default 90).")
     parser.add_argument("--lang", default=None, help="Glyph style for Chinese characters: ja, zh-CN, zh-TW, ko (default: detect).")
     parser.add_argument("--json", action="store_true", help="Print results as JSON.")
     parser.add_argument("-q", "--quiet", action="store_true", help="Only print errors.")
@@ -81,6 +84,9 @@ def main(argv: list | None = None) -> int:
         max_pages=args.max_pages,
         font_dirs=tuple(args.font_dir),
         language=args.lang,
+        output_format=args.format,
+        dpi=args.dpi,
+        jpeg_quality=args.quality,
     )
     workers = max(1, min(args.workers or (os.cpu_count() or 1), len(jobs)))
     t0 = time.perf_counter()
@@ -103,6 +109,7 @@ def main(argv: list | None = None) -> int:
                         "format": r.format,
                         "pages": r.pages,
                         "pdf_size_bytes": r.pdf_size_bytes,
+                        "files": list(r.output_paths) or [r.output_path],
                         "elapsed_ms": round(r.elapsed_ms, 2),
                     }
                 )

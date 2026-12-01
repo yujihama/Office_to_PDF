@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
+use officelite_core::raster::{ImageFormat, ImageOptions};
 use officelite_core::{Converter, Format, Options, Stats};
 
 const USAGE: &str = "\
@@ -17,7 +18,11 @@ ARGS:
     <INPUT>...            Office file(s) and/or directories (searched recursively)
 
 OPTIONS:
-    -o, --output <PATH>   Output PDF (single input) or output directory (several inputs)
+    -o, --output <PATH>   Output file (single input) or output directory (several inputs)
+    -f, --format <FMT>    pdf (default), png or jpeg: images are written one per page as
+                          <name>-1.png, <name>-2.png, ...
+        --dpi <N>         Image resolution in dots per inch (default 150)
+        --quality <1-100> JPEG quality (default 90)
     -w, --workers <N>     Files converted in parallel (default: number of CPU cores)
         --compress <0-9>  PDF compression level; lower = less CPU, bigger files (default 3)
         --gridlines <on|off>  Force spreadsheet gridlines on/off (default: as set in the sheet)
@@ -38,7 +43,7 @@ struct Job {
 }
 
 struct Outcome {
-    result: Result<Stats, String>,
+    result: Result<(Stats, Vec<PathBuf>), String>,
     ms: f64,
 }
 
@@ -137,6 +142,8 @@ fn run() -> i32 {
     let mut opts = Options::default();
     let mut font_dirs: Vec<PathBuf> = Vec::new();
     let (mut json, mut quiet, mut list_fonts) = (false, false, false);
+    let mut image: Option<ImageOptions> = None;
+    let (mut dpi, mut quality): (Option<f32>, Option<u8>) = (None, None);
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -164,6 +171,31 @@ fn run() -> i32 {
                 return 0;
             }
             "-o" | "--output" => output = Some(PathBuf::from(val!("--output"))),
+            "-f" | "--format" => {
+                let v = val!("--format");
+                if v.eq_ignore_ascii_case("pdf") {
+                    image = None;
+                } else if let Some(f) = ImageFormat::parse(&v) {
+                    image = Some(ImageOptions { format: f, ..ImageOptions::default() });
+                } else {
+                    eprintln!("error: unknown format {} (use pdf, png or jpeg)", v);
+                    return 2;
+                }
+            }
+            "--dpi" => match val!("--dpi").parse::<f32>() {
+                Ok(d) if d >= 1.0 && d <= 2400.0 => dpi = Some(d),
+                _ => {
+                    eprintln!("error: --dpi must be between 1 and 2400");
+                    return 2;
+                }
+            },
+            "--quality" => match val!("--quality").parse::<u8>() {
+                Ok(q) if (1..=100).contains(&q) => quality = Some(q),
+                _ => {
+                    eprintln!("error: --quality must be between 1 and 100");
+                    return 2;
+                }
+            },
             "-w" | "--workers" => workers = val!("--workers").parse().ok().filter(|n| *n > 0),
             "--compress" => opts.compress_level = val!("--compress").parse().unwrap_or(3).min(9),
             "--gridlines" => opts.sheet_gridlines = Some(matches!(val!("--gridlines").as_str(), "on" | "1" | "true" | "yes")),
@@ -217,6 +249,26 @@ fn run() -> i32 {
         }
     };
 
+    if let Some(img) = image.as_mut() {
+        if let Some(d) = dpi {
+            img.dpi = d;
+        }
+        if let Some(q) = quality {
+            img.jpeg_quality = q;
+        }
+        img.compress_level = opts.compress_level;
+    }
+    let mut jobs = jobs;
+    if image.is_some() {
+        // Images: the output is a base name; pages become <base>-1.png, <base>-2.png, ...
+        for j in jobs.iter_mut() {
+            let ext = j.output.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if matches!(ext.as_str(), "pdf" | "png" | "jpg" | "jpeg") {
+                j.output.set_extension("");
+            }
+        }
+    }
+
     let t0 = Instant::now();
     let conv = Converter::new(opts);
     let n_workers = workers.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).min(jobs.len()).max(1);
@@ -228,7 +280,11 @@ fn run() -> i32 {
             break;
         }
         let t = Instant::now();
-        let result = conv.convert_file(&jobs[i].input, &jobs[i].output).map_err(|e| e.to_string());
+        let result = match &image {
+            None => conv.convert_file(&jobs[i].input, &jobs[i].output).map(|s| (s, vec![jobs[i].output.clone()])),
+            Some(img) => conv.convert_file_to_images(&jobs[i].input, &jobs[i].output, img),
+        }
+        .map_err(|e| e.to_string());
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         outcomes.lock().unwrap()[i] = Some(Outcome { result, ms });
     };
@@ -251,7 +307,18 @@ fn run() -> i32 {
             let o = o.as_ref().unwrap();
             let common = format!("\"input\": {}, \"output\": {}, \"elapsed_ms\": {:.2}", json_str(&j.input.to_string_lossy()), json_str(&j.output.to_string_lossy()), o.ms);
             match &o.result {
-                Ok(s) => items.push(format!("    {{{}, \"ok\": true, \"format\": \"{}\", \"pages\": {}, \"pdf_size_bytes\": {}}}", common, s.format.as_str(), s.pages, s.pdf_bytes)),
+                Ok((s, files)) => {
+                    let files: Vec<String> = files.iter().map(|f| json_str(&f.to_string_lossy())).collect();
+                    items.push(format!(
+                        "    {{{}, \"ok\": true, \"format\": \"{}\", \"pages\": {}, \"output_bytes\": {}, \"pdf_size_bytes\": {}, \"files\": [{}]}}",
+                        common,
+                        s.format.as_str(),
+                        s.pages,
+                        s.pdf_bytes,
+                        s.pdf_bytes,
+                        files.join(", ")
+                    ))
+                }
                 Err(e) => {
                     failed += 1;
                     items.push(format!("    {{{}, \"ok\": false, \"error\": {}}}", common, json_str(e)));
@@ -263,9 +330,14 @@ fn run() -> i32 {
         for (j, o) in jobs.iter().zip(&outcomes) {
             let o = o.as_ref().unwrap();
             match &o.result {
-                Ok(s) => {
+                Ok((s, files)) => {
                     if !quiet {
-                        println!("[OK] {} -> {} ({} p, {:.1} KiB, {:.1} ms)", j.input.display(), j.output.display(), s.pages, s.pdf_bytes as f64 / 1024.0, o.ms);
+                        let target = if image.is_some() && files.len() > 1 {
+                            format!("{} .. {}", files[0].display(), files[files.len() - 1].display())
+                        } else {
+                            files.first().map(|f| f.display().to_string()).unwrap_or_default()
+                        };
+                        println!("[OK] {} -> {} ({} p, {:.1} KiB, {:.1} ms)", j.input.display(), target, s.pages, s.pdf_bytes as f64 / 1024.0, o.ms);
                     }
                 }
                 Err(e) => {

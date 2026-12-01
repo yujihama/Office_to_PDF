@@ -21,6 +21,7 @@ pub mod numfmt;
 pub mod ooxml;
 pub mod pdf;
 pub mod pptx;
+pub mod raster;
 pub mod script;
 pub mod text;
 pub mod xlsx;
@@ -121,6 +122,7 @@ impl Default for Options {
 pub struct Stats {
     pub format: Format,
     pub pages: usize,
+    /// Total bytes written (the PDF, or all page images together).
     pub pdf_bytes: u64,
 }
 
@@ -131,12 +133,14 @@ pub type EmitFn<'a> = dyn FnMut(&mut FontCtx, Page) + 'a;
 pub struct ParseCtl {
     pub max_pages: usize,
     pub emitted: std::cell::Cell<usize>,
+    /// Set when the page consumer failed (e.g. a write error): parsers should stop.
+    pub abort: std::cell::Cell<bool>,
 }
 
 impl ParseCtl {
     /// Parsers may poll this to stop early.
     pub fn done(&self) -> bool {
-        self.max_pages != 0 && self.emitted.get() >= self.max_pages
+        self.abort.get() || (self.max_pages != 0 && self.emitted.get() >= self.max_pages)
     }
 }
 
@@ -271,7 +275,8 @@ impl Converter {
         }
     }
 
-    fn convert_inner<W: Write>(&self, data: &[u8], name_hint: Option<&str>, out: W) -> Result<Stats, Error> {
+    /// Open the package and set up fonts: (zip, format, font context, document title).
+    fn prepare<'d>(&self, data: &'d [u8], name_hint: Option<&str>) -> Result<(zip::Zip<'d>, Format, FontCtx, Option<String>), Error> {
         if data.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
             return Err(Error::NotOffice("legacy binary (.doc/.xls/.ppt) or password-protected file".into()));
         }
@@ -285,26 +290,188 @@ impl Converter {
         let mut ctx = FontCtx::new(self.fonts.clone());
         let lang = self.options.language.as_deref().and_then(script::CjkLang::from_tag).unwrap_or_else(|| detect_cjk_lang(&zip, format));
         ctx.set_cjk_lang(lang);
-        let counter = CountingWriter { inner: out, n: 0 };
-        let mut pdf = pdf::PdfWriter::new(counter, pdf::PdfOptions { compress_level: self.options.compress_level, title });
-        let max_pages = self.options.max_pages;
-        let ctl = ParseCtl { max_pages, emitted: std::cell::Cell::new(0) };
+        Ok((zip, format, ctx, title))
+    }
+
+    /// Run the format parser, handing every page to `sink`. Returns the number of pages delivered.
+    fn parse(&self, zip: &zip::Zip, format: Format, ctx: &mut FontCtx, sink: &mut dyn FnMut(&mut FontCtx, Page) -> Result<(), Error>) -> Result<usize, Error> {
+        let ctl = ParseCtl { max_pages: self.options.max_pages, emitted: std::cell::Cell::new(0), abort: std::cell::Cell::new(false) };
+        let mut failure: Option<Error> = None;
         {
             let mut emit = |ctx: &mut FontCtx, page: Page| {
-                if !ctl.done() {
-                    pdf.add_page(&page, ctx);
-                    ctl.emitted.set(ctl.emitted.get() + 1);
+                if ctl.done() {
+                    return;
+                }
+                match sink(ctx, page) {
+                    Ok(()) => ctl.emitted.set(ctl.emitted.get() + 1),
+                    Err(e) => {
+                        failure = Some(e);
+                        ctl.abort.set(true);
+                    }
                 }
             };
             match format {
-                Format::Docx => docx::convert(&zip, &mut ctx, &self.options, &ctl, &mut emit)?,
-                Format::Xlsx => xlsx::convert(&zip, &mut ctx, &self.options, &ctl, &mut emit)?,
-                Format::Pptx => pptx::convert(&zip, &mut ctx, &self.options, &ctl, &mut emit)?,
+                Format::Docx => docx::convert(zip, ctx, &self.options, &ctl, &mut emit)?,
+                Format::Xlsx => xlsx::convert(zip, ctx, &self.options, &ctl, &mut emit)?,
+                Format::Pptx => pptx::convert(zip, ctx, &self.options, &ctl, &mut emit)?,
             }
         }
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        Ok(ctl.emitted.get())
+    }
+
+    fn convert_inner<W: Write>(&self, data: &[u8], name_hint: Option<&str>, out: W) -> Result<Stats, Error> {
+        let (zip, format, mut ctx, title) = self.prepare(data, name_hint)?;
+        let counter = CountingWriter { inner: out, n: 0 };
+        let mut pdf = pdf::PdfWriter::new(counter, pdf::PdfOptions { compress_level: self.options.compress_level, title });
+        self.parse(&zip, format, &mut ctx, &mut |ctx, page| {
+            pdf.add_page(&page, ctx);
+            Ok(())
+        })?;
         let pages = pdf.page_count().max(1);
         let counter = pdf.finish()?;
         Ok(Stats { format, pages, pdf_bytes: counter.n })
+    }
+
+    /// Convert a document to one image per page. `on_page(index, encoded_image)` receives the pages
+    /// in order as soon as each one is rendered (index starts at 0). A document without content
+    /// yields one blank page, as with PDF output.
+    pub fn convert_to_images(&self, data: &[u8], name_hint: Option<&str>, img: &raster::ImageOptions, on_page: &mut dyn FnMut(usize, Vec<u8>) -> Result<(), Error>) -> Result<Stats, Error> {
+        let threads = match img.threads {
+            0 => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+            n => n,
+        }
+        .clamp(1, 16);
+        let run = || -> Result<Stats, Error> {
+            let (zip, format, mut ctx, _) = self.prepare(data, name_hint)?;
+            let mut ras = raster::Rasterizer::new();
+            if threads <= 1 {
+                // Draw and encode on this thread.
+                let mut index = 0usize;
+                let mut bytes = 0u64;
+                let mut render = |ctx: &mut FontCtx, page: &Page, index: &mut usize, bytes: &mut u64| -> Result<(), Error> {
+                    let enc = ras.render(page, ctx, img.dpi, img.max_pixels).encode(img);
+                    *bytes += enc.len() as u64;
+                    on_page(*index, enc)?;
+                    *index += 1;
+                    Ok(())
+                };
+                self.parse(&zip, format, &mut ctx, &mut |ctx, page| render(ctx, &page, &mut index, &mut bytes))?;
+                if index == 0 {
+                    render(&mut ctx, &Page::new(ir::A4_W, ir::A4_H), &mut index, &mut bytes)?;
+                }
+                return Ok(Stats { format, pages: index, pdf_bytes: bytes });
+            }
+            // Pipeline: this thread parses and draws; encoder threads compress (the most expensive
+            // step); finished pages are handed to `on_page` strictly in order.
+            use std::collections::BTreeMap;
+            use std::sync::mpsc;
+            let (job_tx, job_rx) = mpsc::sync_channel::<(usize, raster::RgbImage)>(threads);
+            let job_rx = std::sync::Mutex::new(job_rx);
+            let (done_tx, done_rx) = mpsc::channel::<(usize, Vec<u8>)>();
+            std::thread::scope(|scope| -> Result<Stats, Error> {
+                for _ in 0..threads {
+                    let done_tx = done_tx.clone();
+                    let job_rx = &job_rx;
+                    scope.spawn(move || loop {
+                        let job = match job_rx.lock() {
+                            Ok(rx) => rx.recv(),
+                            Err(_) => break,
+                        };
+                        let Ok((i, pixels)) = job else { break };
+                        if done_tx.send((i, pixels.encode(img))).is_err() {
+                            break;
+                        }
+                    });
+                }
+                drop(done_tx);
+                let mut pending: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+                let mut next = 0usize;
+                let mut bytes = 0u64;
+                let mut sent = 0usize;
+                let mut deliver = |pending: &mut BTreeMap<usize, Vec<u8>>, next: &mut usize, bytes: &mut u64| -> Result<(), Error> {
+                    while let Some(enc) = pending.remove(next) {
+                        *bytes += enc.len() as u64;
+                        on_page(*next, enc)?;
+                        *next += 1;
+                    }
+                    Ok(())
+                };
+                let mut result: Result<(), Error> = Ok(());
+                {
+                    let mut submit = |ctx: &mut FontCtx, page: &Page| -> Result<(), Error> {
+                        let pixels = ras.render(page, ctx, img.dpi, img.max_pixels);
+                        if job_tx.send((sent, pixels)).is_err() {
+                            return Err(Error::Malformed("image encoder stopped".into()));
+                        }
+                        sent += 1;
+                        // Hand over whatever is finished so memory stays bounded.
+                        while let Ok((i, enc)) = done_rx.try_recv() {
+                            pending.insert(i, enc);
+                        }
+                        deliver(&mut pending, &mut next, &mut bytes)
+                    };
+                    match self.parse(&zip, format, &mut ctx, &mut |ctx, page| submit(ctx, &page)) {
+                        Ok(0) => result = submit(&mut ctx, &Page::new(ir::A4_W, ir::A4_H)),
+                        Ok(_) => {}
+                        Err(e) => result = Err(e),
+                    }
+                }
+                drop(job_tx);
+                for (i, enc) in done_rx.iter() {
+                    pending.insert(i, enc);
+                    if result.is_ok() {
+                        result = deliver(&mut pending, &mut next, &mut bytes);
+                    }
+                }
+                result?;
+                Ok(Stats { format, pages: next, pdf_bytes: bytes })
+            })
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+            Ok(r) => r,
+            Err(p) => {
+                let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown".into());
+                Err(Error::Malformed(format!("internal error while converting ({})", msg)))
+            }
+        }
+    }
+
+    /// Convert a file to page images named `<base>-1.<ext>`, `<base>-2.<ext>`, ... (`base` is a path
+    /// without extension). Each file appears atomically; on failure the pages written so far are removed.
+    pub fn convert_file_to_images(&self, input: &Path, base: &Path, img: &raster::ImageOptions) -> Result<(Stats, Vec<std::path::PathBuf>), Error> {
+        let file = std::fs::File::open(input)?;
+        // SAFETY: read-only mapping; the usual caveat (another process truncating the file) applies.
+        let map = unsafe { memmap2::Mmap::map(&file) }?;
+        if let Some(parent) = base.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let name = input.file_name().and_then(|n| n.to_str());
+        let stem = base.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "page".into());
+        let mut written: Vec<std::path::PathBuf> = Vec::new();
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let result = self.convert_to_images(&map, name, img, &mut |i, bytes| {
+            let path = base.with_file_name(format!("{}-{}.{}", stem, i + 1, img.format.extension()));
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = path.with_extension(format!("{}.tmp{}-{}", img.format.extension(), std::process::id(), seq));
+            std::fs::write(&tmp, &bytes)?;
+            std::fs::rename(&tmp, &path)?;
+            written.push(path);
+            Ok(())
+        });
+        match result {
+            Ok(stats) => Ok((stats, written)),
+            Err(e) => {
+                for p in &written {
+                    let _ = std::fs::remove_file(p);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Convert an in-memory document to PDF bytes.

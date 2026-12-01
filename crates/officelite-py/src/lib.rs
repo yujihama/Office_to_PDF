@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use officelite_core::fonts::FontSystem;
+use officelite_core::raster::{ImageFormat, ImageOptions};
 use officelite_core::{Converter, Error, Options};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
@@ -43,6 +44,14 @@ fn to_py_err(e: Error) -> PyErr {
 
 fn make_options(compress_level: u8, gridlines: Option<bool>, fit_width: bool, max_pages: usize, language: Option<String>) -> Options {
     Options { compress_level: compress_level.min(9), sheet_gridlines: gridlines, sheet_fit_width: fit_width, max_pages, language, ..Options::default() }
+}
+
+fn image_options(format: &str, dpi: f32, jpeg_quality: u8, threads: usize, compress_level: u8) -> PyResult<ImageOptions> {
+    let format = ImageFormat::parse(format).ok_or_else(|| PyValueError::new_err(format!("unknown image format {:?} (use \"png\" or \"jpeg\")", format)))?;
+    if !(1.0..=2400.0).contains(&dpi) {
+        return Err(PyValueError::new_err("dpi must be between 1 and 2400"));
+    }
+    Ok(ImageOptions { format, dpi, jpeg_quality: jpeg_quality.clamp(1, 100), threads, compress_level: compress_level.min(9), ..ImageOptions::default() })
 }
 
 #[pymodule]
@@ -101,6 +110,70 @@ mod _native {
         });
         let stats = result.map_err(to_py_err)?;
         Ok((stats.format.as_str(), stats.pages, stats.pdf_bytes))
+    }
+
+    /// Convert document bytes to page images. Returns `(list_of_image_bytes, format, pages)`.
+    #[pyfunction]
+    #[pyo3(signature = (data, name_hint=None, image_format="png", dpi=150.0, jpeg_quality=90, threads=0, compress_level=3, gridlines=None, fit_width=false, max_pages=0, font_dirs=Vec::new(), language=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn convert_bytes_to_images<'py>(
+        py: Python<'py>,
+        data: &[u8],
+        name_hint: Option<&str>,
+        image_format: &str,
+        dpi: f32,
+        jpeg_quality: u8,
+        threads: usize,
+        compress_level: u8,
+        gridlines: Option<bool>,
+        fit_width: bool,
+        max_pages: usize,
+        font_dirs: Vec<String>,
+        language: Option<String>,
+    ) -> PyResult<(Vec<Bound<'py, PyBytes>>, &'static str, usize)> {
+        let img = image_options(image_format, dpi, jpeg_quality, threads, compress_level)?;
+        let opts = make_options(compress_level, gridlines, fit_width, max_pages, language);
+        let result = py.detach(|| {
+            let conv = Converter::with_fonts(font_system(&font_dirs), opts);
+            let mut pages: Vec<Vec<u8>> = Vec::new();
+            conv.convert_to_images(data, name_hint, &img, &mut |_, bytes| {
+                pages.push(bytes);
+                Ok(())
+            })
+            .map(|stats| (pages, stats))
+        });
+        let (pages, stats) = result.map_err(to_py_err)?;
+        Ok((pages.iter().map(|p| PyBytes::new(py, p)).collect(), stats.format.as_str(), stats.pages))
+    }
+
+    /// Convert a file to page images `<base>-1.<ext>`, `<base>-2.<ext>`, ...
+    /// Returns `(format, pages, total_bytes, paths)`.
+    #[pyfunction]
+    #[pyo3(signature = (input, base, image_format="png", dpi=150.0, jpeg_quality=90, threads=0, compress_level=3, gridlines=None, fit_width=false, max_pages=0, font_dirs=Vec::new(), language=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn convert_file_to_images(
+        py: Python<'_>,
+        input: PathBuf,
+        base: PathBuf,
+        image_format: &str,
+        dpi: f32,
+        jpeg_quality: u8,
+        threads: usize,
+        compress_level: u8,
+        gridlines: Option<bool>,
+        fit_width: bool,
+        max_pages: usize,
+        font_dirs: Vec<String>,
+        language: Option<String>,
+    ) -> PyResult<(&'static str, usize, u64, Vec<PathBuf>)> {
+        let img = image_options(image_format, dpi, jpeg_quality, threads, compress_level)?;
+        let opts = make_options(compress_level, gridlines, fit_width, max_pages, language);
+        let result = py.detach(|| {
+            let conv = Converter::with_fonts(font_system(&font_dirs), opts);
+            conv.convert_file_to_images(&input, &base, &img)
+        });
+        let (stats, paths) = result.map_err(to_py_err)?;
+        Ok((stats.format.as_str(), stats.pages, stats.pdf_bytes, paths))
     }
 
     /// Detect the document type ("docx" / "xlsx" / "pptx") from the package contents.

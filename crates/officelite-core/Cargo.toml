@@ -24,3 +24,6 @@ rustc-hash = "2"
 rustybuzz = "0.20"
 # Unicode Bidirectional Algorithm (UAX #9) for right-to-left text: MIT OR Apache-2.0.
 unicode-bidi = "0.3"
+# Image output: path rasterizer (no dependencies, Apache-2.0 OR MIT) and JPEG decoder (MIT OR Apache-2.0 OR Zlib).
+zeno = "0.3"
+zune-jpeg = { version = "0.4", default-features = false, features = ["std"] }

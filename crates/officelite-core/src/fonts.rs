@@ -92,6 +92,11 @@ impl LoadedFace {
         self.face.number_of_glyphs()
     }
 
+    /// Feed the outline of a glyph (font units, y up) to `builder`. Returns false for empty glyphs.
+    pub fn outline(&self, gid: u16, builder: &mut dyn ttf_parser::OutlineBuilder) -> bool {
+        self.face.outline_glyph(ttf_parser::GlyphId(gid), builder).is_some()
+    }
+
     /// The face prepared for OpenType shaping (GSUB/GPOS), built once.
     pub fn shaper(&self) -> Option<&rustybuzz::Face<'static>> {
         self.shaper.get_or_init(|| rustybuzz::Face::from_slice(self.data, self.index)).as_ref()

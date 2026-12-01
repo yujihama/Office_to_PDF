@@ -250,6 +250,50 @@ class OfficeLiteTestSuite(unittest.TestCase):
         self.assertIn("CJKtc", fonts_for("zh-TW"))
         self.assertIn("CJKkr", fonts_for("ko"))
 
+    # ------------------------------------------------------------------ image output
+
+    def test_png_and_jpeg_output(self) -> None:
+        from officelite_pdf import convert_to_images
+
+        out_base = self.root / "img_out" / "deck"
+        paths = convert_to_images(self.pptx_path, out_base, dpi=72)
+        self.assertEqual([Path(p).name for p in paths], ["deck-1.png", "deck-2.png"])
+        with Image.open(paths[0]) as im:
+            self.assertEqual(im.format, "PNG")
+            # 13.333 x 7.5 inch slide at 72 dpi
+            self.assertEqual(im.size, (960, 540))
+        jpgs = convert_to_images(self.docx_path.read_bytes(), image_format="jpeg", dpi=50)
+        self.assertEqual(len(jpgs), 1)
+        with Image.open(BytesIO(jpgs[0])) as im:
+            self.assertEqual(im.format, "JPEG")
+            self.assertEqual(im.size, (round(8.5 * 50), round(11 * 50)))
+
+    def test_image_output_matches_pdf_rendering(self) -> None:
+        import pypdfium2 as pdfium
+        from PIL import ImageChops, ImageStat
+
+        for src in (self.docx_path, self.xlsx_path, self.pptx_path):
+            raw = src.read_bytes()
+            pdf = pdfium.PdfDocument(convert_bytes(raw))
+            images = convert_bytes(raw, options=ConversionOptions(output_format="png", dpi=60))
+            self.assertIsInstance(images, list)
+            self.assertEqual(len(images), len(pdf))
+            for i, png in enumerate(images):
+                ours = Image.open(BytesIO(png)).convert("RGB")
+                ref = pdf[i].render(scale=60 / 72).to_pil().convert("RGB").resize(ours.size)
+                diff = sum(ImageStat.Stat(ImageChops.difference(ours, ref)).mean) / 3
+                self.assertLess(diff, 6.0, f"{src.name} page {i + 1} differs from the PDF rendering ({diff:.2f})")
+
+    def test_image_output_errors_leave_no_files(self) -> None:
+        bad = self.root / "bad_img.docx"
+        bad.write_bytes(b"garbage")
+        out_dir = self.root / "img_bad"
+        with self.assertRaises(UnsupportedOfficeFormatError):
+            OfficeConverter(ConversionOptions(output_format="png")).convert_file(bad, out_dir / "x")
+        self.assertFalse(out_dir.exists() and any(out_dir.iterdir()))
+        with self.assertRaises(ValueError):
+            ConversionOptions(output_format="gif")
+
     # ------------------------------------------------------------------ images
 
     def test_jpeg_images_are_embedded_without_reencoding(self) -> None:

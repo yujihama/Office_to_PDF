@@ -55,10 +55,16 @@ def convert_bytes(
     fmt: Optional[str] = None,
     backend: BackendChoice = "auto",
     options: Optional[ConversionOptions] = None,
-) -> bytes:
-    """Convert Office bytes (or a binary stream) to PDF bytes entirely in memory."""
+):
+    """Convert Office bytes (or a binary stream) entirely in memory.
+
+    Returns the PDF as bytes, or - when `options.output_format` is "png" / "jpeg" - a list with
+    one encoded image per page.
+    """
     conv = OfficeConverter(options) if options is not None else _get_default_converter()
     res = conv.convert_bytes(data, filename_hint=filename_hint, fmt=fmt)
+    if res.images is not None:
+        return res.images
     assert res.pdf_bytes is not None
     return res.pdf_bytes
 
@@ -75,6 +81,30 @@ def convert_batch(
     """Convert a batch of Office files concurrently."""
     with ConverterPool(max_workers=max_workers, mode=mode, options=options) as pool:  # type: ignore[arg-type]
         return pool.convert_batch(inputs, return_exceptions=return_exceptions)
+
+
+def convert_to_images(
+    source: Union[str, Path, bytes, bytearray, memoryview, BinaryIO],
+    output_base: Optional[Union[str, Path]] = None,
+    *,
+    image_format: str = "png",
+    dpi: float = 150.0,
+    jpeg_quality: int = 90,
+    options: Optional[ConversionOptions] = None,
+) -> list:
+    """Render every page as an image.
+
+    - `source` is a file path: pages are written to `<output_base>-1.png`, ... (default: next to
+      the input) and the list of written paths is returned.
+    - `source` is bytes or a stream: the encoded images are returned as a list of bytes.
+    """
+    from dataclasses import replace
+
+    opts = replace(options or ConversionOptions(), output_format=image_format, dpi=dpi, jpeg_quality=jpeg_quality)
+    conv = OfficeConverter(opts)
+    if isinstance(source, (str, Path)):
+        return list(conv.convert_file(source, output_base).output_paths)
+    return conv.convert_bytes(source).images or []
 
 
 def available_font_families(font_dirs: Sequence[Union[str, Path]] = ()) -> list:
@@ -97,6 +127,7 @@ __all__ = [
     "convert",
     "convert_batch",
     "convert_bytes",
+    "convert_to_images",
     "detect_office_format",
     "get_current_rss_mb",
 ]

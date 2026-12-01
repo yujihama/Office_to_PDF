@@ -1,6 +1,6 @@
 # OfficeLite-PDF
 
-**Word・Excel・PowerPoint（`.docx` / `.xlsx` / `.pptx`）を PDF に変換する、LibreOffice の代わりになる軽量ツールです。**
+**Word・Excel・PowerPoint（`.docx` / `.xlsx` / `.pptx`）を PDF に変換する、LibreOffice の代わりになる軽量ツールです。PDF の代わりに、ページごとの画像（PNG / JPEG）として出力することもできます。**
 
 - LibreOffice のインストールも起動も不要。1 個の実行ファイル（または Python パッケージ）だけで動きます。
 - 変換の中核は Rust 製。CPU をほとんど使わず、1 ファイル数ミリ秒〜数十ミリ秒で終わります。
@@ -125,7 +125,44 @@ cargo build --release
 | `--max-pages N` | 先頭 N ページだけ変換（プレビュー用途） |
 | `--font-dir DIR` | フォントを探すフォルダを追加 |
 | `--lang ja/zh-CN/zh-TW/ko` | 漢字の字形を指定（既定：文書から自動判定） |
+| `-f, --format pdf/png/jpeg` | 出力形式（既定 pdf）。画像はページごとに `名前-1.png`、`名前-2.png` … と出力 |
+| `--dpi N` | 画像の解像度（既定 150。72 で「1 ポイント = 1 ピクセル」） |
+| `--quality 1-100` | JPEG の画質（既定 90） |
 | `--list-fonts` | 利用できるフォントの一覧を表示 |
+
+### 画像（PNG / JPEG）で出力する
+
+```bash
+# 各ページを PNG に（report-1.png, report-2.png, ...）
+./target/release/officelite-pdf report.docx -o out/report -f png
+
+# 解像度と画質を指定して JPEG に
+./target/release/officelite-pdf slides.pptx -o out/slides -f jpeg --dpi 200 --quality 85
+```
+
+```python
+from officelite_pdf import convert_to_images, convert_bytes, ConversionOptions
+
+# ファイル → 画像ファイル（書き出したパスの一覧が返ります）
+paths = convert_to_images("slides.pptx", "out/slides", image_format="png", dpi=150)
+
+# メモリ上で：ページごとの画像データ（bytes）の一覧
+images = convert_to_images(open("budget.xlsx", "rb").read(), image_format="jpeg", dpi=100)
+
+# 既存の API でも ConversionOptions で切り替えられます
+images = convert_bytes(data, options=ConversionOptions(output_format="png", dpi=120))
+```
+
+画像は PDF と同じ配置計算から直接描いているため、PDF を画像化した場合と内容が一致します（自動テストで、本ツールの PDF を Chrome の描画部品 pdfium で画像化したものとピクセル単位で比較しています）。
+複数のページは、描画しながら別の CPU コアで並行して PNG / JPEG に書き出します。
+
+画像出力の速さ（150 dpi、プロセス起動を含む）：
+
+| ファイル | PNG 所要時間 | JPEG 所要時間 | 参考：PDF を poppler の pdftoppm で PNG 化 |
+| :-- | --: | --: | --: |
+| Word 約 55 ページ | 0.49 秒 | 0.44 秒 | 4.4 秒 |
+| PowerPoint 40 枚 | 0.44 秒 | 0.41 秒 | 4.0 秒 |
+| Excel 264 ページ分 | 1.9 秒 | 1.9 秒 | 20.5 秒 |
 
 ### 2. Python から使う
 
@@ -177,8 +214,9 @@ python server.py --port 8080
 ## ライセンスについて
 
 - 本ツール自体：**MIT ライセンス**（`LICENSE`）
-- 実行ファイル・Python 拡張に組み込まれる部品：`THIRD_PARTY_LICENSES.md` に全 28 件を記載。**すべて MIT または Apache-2.0 で利用可能**です。
+- 実行ファイル・Python 拡張に組み込まれる部品：`THIRD_PARTY_LICENSES.md` に全 31 件を記載。**すべて MIT または Apache-2.0 で利用可能**です。
   - うち 1 件（`unicode-properties`：文字の分類表）は、MIT / Apache-2.0 のプログラムに、Unicode 協会の文字データ由来の表が含まれています。このデータには「Unicode License v3」が付いています。商用利用・改変・再配布・販売はすべて自由で、条件は MIT と同じく「著作権表示と許諾文を同梱すること」だけです（許諾文は `THIRD_PARTY_LICENSES.md` に収録済み）。Rust 本体を含め、文字を扱うほぼすべてのソフトが同じデータを使っています。
+- 画像出力の部品は、条件を満たすものだけを選んでいます。高機能な描画部品 vello_cpu は MIT / Apache-2.0 ですが、依存部品の 1 つ（foldhash）が Zlib ライセンスのみのため採用していません。既存の JPEG 書き出し部品も IJG ライセンスが付くため使わず、自前で実装しました。
 - この一覧は手作業ではなく、次のコマンドで機械的に作成・検査しています（MIT / Apache-2.0 で使えない部品が 1 つでも混ざると失敗します。`--strict` を付けると上記の Unicode データも不合格として扱います）。
 
   ```bash
@@ -194,6 +232,7 @@ v0.1 との違い：
 | 画像処理 | Pillow（HPND） | 自前（MIT） |
 | 文字の形の処理（シェーピング） | なし | rustybuzz（MIT） |
 | 右から左の文字の並べ替え | なし | unicode-bidi（MIT / Apache-2.0） |
+| 画像出力 | なし | 図形の塗りつぶしに zeno（MIT / Apache-2.0）、JPEG の読み込みに zune-jpeg（MIT / Apache-2.0 / Zlib から選択）。色の合成・拡大縮小・文字の描画・PNG / JPEG の書き出しは自前 |
 | 実行時に必要な Python ライブラリ | 6 個 | **0 個** |
 
 ### 圧縮ライブラリ（libdeflate）について
@@ -312,6 +351,7 @@ crates/officelite-core/   変換エンジン本体（Rust）
   src/image.rs            画像の埋め込み
   src/chart.rs            グラフの描画
   src/pdf.rs              PDF の書き出し
+  src/raster.rs           画像（PNG / JPEG）の描画と書き出し
 crates/officelite-cli/    コマンド（officelite-pdf）
 crates/officelite-py/     Python 用の接続部分
 src/officelite_pdf/       Python パッケージ（API・並行処理・コマンド）

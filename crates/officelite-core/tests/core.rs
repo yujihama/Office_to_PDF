@@ -501,3 +501,48 @@ fn cjk_after_rtl_text_still_breaks_between_characters() {
     let first: String = lay.lines[0].runs.iter().map(|r| r.text.as_str()).collect();
     assert!(first.contains('全'), "first line should end inside the CJK word: {:?}", first);
 }
+
+// ---------------------------------------------------------------- image output
+
+fn dark_pixels(img: &officelite_core::raster::RgbImage) -> usize {
+    img.data.chunks(3).filter(|p| p[0] < 128 && p[1] < 128 && p[2] < 128).count()
+}
+
+#[test]
+fn raster_draws_text_in_rotated_and_clipped_boxes() {
+    let Some(mut ctx) = ctx() else { return };
+    use officelite_core::raster::Rasterizer;
+    let mut counts = Vec::new();
+    for deg in [0.0f32, 30.0, 90.0, 180.0] {
+        let mut p = Page::new(200.0, 200.0);
+        p.cmds.push(Cmd::rotate_flip(deg, false, false, 100.0, 100.0));
+        p.cmds.push(Cmd::PushClip { x: 40.0, y: 80.0, w: 120.0, h: 40.0 });
+        p.cmds.push(Cmd::TextBox(Box::new(TextBox::new(40.0, 80.0, 120.0, 40.0, vec![Paragraph::simple("HELLO WORLD", FontSpec::sized(14.0), HAlign::Left)]))));
+        p.cmds.push(Cmd::Pop);
+        p.cmds.push(Cmd::Pop);
+        let img = Rasterizer::new().render(&p, &mut ctx, 144.0, 1 << 30);
+        assert_eq!((img.width, img.height), (400, 400));
+        counts.push(dark_pixels(&img));
+    }
+    // The same text drawn at any angle covers a similar number of pixels.
+    let base = counts[0] as f32;
+    assert!(base > 200.0, "text must be visible: {:?}", counts);
+    for c in &counts {
+        assert!((*c as f32 - base).abs() / base < 0.35, "rotated text differs too much: {:?}", counts);
+    }
+}
+
+#[test]
+fn raster_respects_clip_and_background() {
+    let Some(mut ctx) = ctx() else { return };
+    use officelite_core::raster::Rasterizer;
+    let mut p = Page::new(100.0, 100.0);
+    p.background = Some(Color::rgb8(0, 0, 255));
+    p.cmds.push(Cmd::PushClip { x: 0.0, y: 0.0, w: 50.0, h: 100.0 });
+    p.cmds.push(Cmd::Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0, fill: Some(Color::rgb8(255, 0, 0)), stroke: None, radius: 0.0 });
+    p.cmds.push(Cmd::Pop);
+    let img = Rasterizer::new().render(&p, &mut ctx, 72.0, 1 << 30);
+    let px = |x: usize, y: usize| &img.data[(y * 100 + x) * 3..(y * 100 + x) * 3 + 3];
+    assert_eq!(px(10, 50), &[255, 0, 0], "inside the clip");
+    assert_eq!(px(90, 50), &[0, 0, 255], "outside the clip keeps the background");
+}

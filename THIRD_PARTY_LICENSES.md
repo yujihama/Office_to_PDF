@@ -36,6 +36,9 @@ Every crate is usable under the MIT licence or the Apache License 2.0.
 | unicode-ccc | 0.4.0 | MIT/Apache-2.0 | https://github.com/RazrFalcon/unicode-ccc |
 | unicode-properties | 0.1.5 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/unicode-rs/unicode-properties |
 | unicode-script | 0.5.9 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-script |
+| zeno | 0.3.3 | Apache-2.0 OR MIT | https://github.com/dfrg/zeno |
+| zune-core | 0.4.12 | MIT OR Apache-2.0 OR Zlib |  |
+| zune-jpeg | 0.4.21 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg |
 
 ## Unicode character data
 
