@@ -16,11 +16,31 @@ const GRID: Color = Color::rgb8(0xD9, 0xD9, 0xD9);
 
 #[allow(clippy::too_many_arguments)]
 fn label(chart: &Chart, x: f32, y: f32, w: f32, h: f32, text: &str, size: f32, bold: bool, color: Color, align: HAlign, valign: VAlign) -> Cmd {
-    let font = FontSpec { size, bold, color, ..chart.font };
+    // Sizes at call sites are for an 8 pt base; scale everything with the chart's text size.
+    let k = scale(chart);
+    let (h2, w2) = (h * k, w * k.max(1.0));
+    let y = match valign {
+        VAlign::Top => y,
+        VAlign::Middle => y + (h - h2) * 0.5,
+        VAlign::Bottom => y + h - h2,
+    };
+    let x = match align {
+        HAlign::Center => x + (w - w2) * 0.5,
+        HAlign::Right => x + w - w2,
+        _ => x,
+    };
+    let (w, h) = (w2, h2);
+    let font = FontSpec { size: size * k, bold, color, ..chart.font };
     let mut tb = TextBox::new(x, y, w, h, vec![Paragraph::simple(text, font, align)]);
     tb.valign = valign;
     tb.wrap = false;
     Cmd::TextBox(Box::new(tb))
+}
+
+/// Text scale relative to the 8 pt base the layout constants below were tuned for.
+/// `chart.font.size` is the chart's base text size (Office default 10 pt).
+fn scale(chart: &Chart) -> f32 {
+    (chart.font.size / 8.0).clamp(0.5, 3.0)
 }
 
 fn fmt_value(v: f64) -> String {
@@ -76,10 +96,11 @@ pub fn decompose(chart: &Chart) -> Vec<Cmd> {
     if chart.show_frame {
         cmds.push(Cmd::Rect { x, y, w, h, fill: Some(Color::WHITE), stroke: Some(Stroke::solid(GRID, 0.75)), radius: 0.0 });
     }
+    let k = scale(chart);
     let mut cur_y = y + 4.0;
     if let Some(title) = &chart.title {
-        cmds.push(label(chart, x + 8.0, cur_y, w - 16.0, 20.0, title, 12.0, false, TEXT, HAlign::Center, VAlign::Middle));
-        cur_y += 22.0;
+        cmds.push(label(chart, x + 8.0, cur_y, (w - 16.0) / k.max(1.0), 20.0, title, 11.2, false, TEXT, HAlign::Center, VAlign::Top));
+        cur_y += 22.0 * k;
     }
 
     // Legend
@@ -99,17 +120,17 @@ pub fn decompose(chart: &Chart) -> Vec<Cmd> {
             }
         }
     }
-    let legend_h = if legend.is_empty() { 0.0 } else { 16.0 };
+    let legend_h = if legend.is_empty() { 0.0 } else { 16.0 * k };
     let bottom = y + h - 4.0 - legend_h;
     if !legend.is_empty() {
         // Centred row at the bottom, like Office's default legend position for these charts.
         let n = legend.len().min(8);
-        let step = ((w - 24.0) / n as f32).min(110.0);
+        let step = ((w - 24.0) / n as f32).min(110.0 * k);
         let mut lx = x + (w - step * n as f32) * 0.5;
         let ly = y + h - 4.0 - legend_h;
         for (name, col) in legend.iter().take(n) {
-            cmds.push(Cmd::Rect { x: lx, y: ly + 5.0, w: 7.0, h: 7.0, fill: Some(*col), stroke: None, radius: 0.0 });
-            cmds.push(label(chart, lx + 10.0, ly, (step - 12.0).max(20.0), 16.0, name, 8.0, false, TEXT, HAlign::Left, VAlign::Middle));
+            cmds.push(Cmd::Rect { x: lx, y: ly + (legend_h - 7.0 * k) * 0.5, w: 7.0 * k, h: 7.0 * k, fill: Some(*col), stroke: None, radius: 0.0 });
+            cmds.push(label(chart, lx + 10.0 * k, ly + legend_h * 0.5 - 8.0, (step - 12.0 * k).max(20.0) / k.max(1.0), 16.0, name, 8.0, false, TEXT, HAlign::Left, VAlign::Middle));
             lx += step;
         }
     }
@@ -244,8 +265,8 @@ pub fn decompose(chart: &Chart) -> Vec<Cmd> {
     if chart.kind == ChartKind::Bar {
         // ---- horizontal bars
         let max_chars = (0..n_cats).map(|i| cat(i).chars().map(|ch| if ch.is_ascii() { 0.55 } else { 1.0 }).sum::<f32>()).fold(2.0, f32::max);
-        let label_w = (max_chars * 8.5 + 10.0).clamp(30.0, w * 0.35);
-        let axis_h = if chart.show_val_axis { 16.0 } else { 4.0 };
+        let label_w = (max_chars * 8.5 * k + 10.0).clamp(30.0, w * 0.35);
+        let axis_h = if chart.show_val_axis { 16.0 * k } else { 4.0 };
         let plot_x = x + label_w;
         let plot_y = cur_y + 4.0;
         let plot_w = (w - label_w - 30.0).max(24.0);
@@ -321,11 +342,11 @@ pub fn decompose(chart: &Chart) -> Vec<Cmd> {
     }
 
     // ---- vertical columns / lines
-    let axis_w = if chart.show_val_axis { ticks.iter().map(|t| tick_label(*t).len()).max().unwrap_or(1) as f32 * 4.6 + 10.0 } else { 8.0 };
+    let axis_w = if chart.show_val_axis { ticks.iter().map(|t| tick_label(*t).len()).max().unwrap_or(1) as f32 * 4.6 * k + 10.0 } else { 8.0 };
     let plot_x = x + axis_w;
     let plot_y = cur_y + 8.0;
     let plot_w = (w - axis_w - 10.0).max(20.0);
-    let plot_h = (bottom - 16.0 - plot_y).max(20.0);
+    let plot_h = (bottom - 16.0 * k - plot_y).max(20.0);
     if chart.show_val_axis {
         for t in &ticks {
             let gy = plot_y + plot_h * (1.0 - frac(*t));
@@ -365,7 +386,7 @@ pub fn decompose(chart: &Chart) -> Vec<Cmd> {
                         let (ly, fg) = match dl.position {
                             LabelPos::InEnd => (top + 2.0, if series_color(s, c).luminance() < 0.55 { Color::WHITE } else { TEXT }),
                             LabelPos::Center => (top + bh * 0.5 - 6.5, if series_color(s, c).luminance() < 0.55 && !ser.no_fill { Color::WHITE } else { TEXT }),
-                            LabelPos::OutEnd => (top - 14.0, TEXT),
+                            LabelPos::OutEnd => (top - 14.0 * k, TEXT),
                         };
                         cmds.push(label(chart, bx - 14.0, ly, bar_w + 28.0, 13.0, &dl.text, 8.5, dl.bold, dl.color.unwrap_or(fg), HAlign::Center, VAlign::Middle));
                     }
@@ -388,7 +409,7 @@ pub fn decompose(chart: &Chart) -> Vec<Cmd> {
                         cmds.push(Cmd::Rect { x: bx, y: top, w: (bar_w - 1.0).max(1.0), h: bh, fill: Some(series_color(s, c)), stroke: None, radius: 0.0 });
                     }
                     if let Some(dl) = ser.data_label(c) {
-                        let ly = if dl.position == LabelPos::InEnd { top + 2.0 } else { top - 13.0 };
+                        let ly = if dl.position == LabelPos::InEnd { top + 2.0 } else { top - 13.0 * k };
                         cmds.push(label(chart, bx - 16.0, ly, bar_w + 32.0, 13.0, &dl.text, 8.0, dl.bold, dl.color.unwrap_or(TEXT), HAlign::Center, VAlign::Middle));
                     }
                 }
@@ -406,7 +427,7 @@ pub fn decompose(chart: &Chart) -> Vec<Cmd> {
             for (c, (px, py)) in pts.iter().enumerate() {
                 cmds.push(Cmd::Ellipse { cx: *px, cy: *py, rx: 2.4, ry: 2.4, fill: Some(col), stroke: None });
                 if let Some(dl) = ser.data_label(c) {
-                    cmds.push(label(chart, px - 30.0, py - 15.0, 60.0, 12.0, &dl.text, 8.0, dl.bold, dl.color.unwrap_or(TEXT), HAlign::Center, VAlign::Middle));
+                    cmds.push(label(chart, px - 30.0, py - 3.0 - 12.0 * k, 60.0, 12.0, &dl.text, 8.0, dl.bold, dl.color.unwrap_or(TEXT), HAlign::Center, VAlign::Middle));
                 }
             }
         }

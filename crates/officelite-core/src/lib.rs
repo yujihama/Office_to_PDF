@@ -325,7 +325,10 @@ impl Converter {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let tmp = output.with_extension(format!("pdf.tmp{}", std::process::id()));
+        // Unique per call: several threads may write the same output name at the same time.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = output.with_extension(format!("pdf.tmp{}-{}", std::process::id(), seq));
         let name = input.file_name().and_then(|n| n.to_str());
         let result = (|| -> Result<Stats, Error> {
             let out = std::fs::File::create(&tmp)?;

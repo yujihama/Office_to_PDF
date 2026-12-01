@@ -304,10 +304,13 @@ class AsyncConverterPool:
 
     async def convert_many(self, paths: Sequence[PathLike], output_dir: Optional[PathLike] = None) -> list:
         out_root = Path(output_dir) if output_dir else None
+        in_paths = [Path(p) for p in paths]
+        # `report.docx` + `report.xlsx` in one folder -> `report_docx.pdf`, `report_xlsx.pdf`
+        stems = [p.stem for p in in_paths]
         tasks = []
-        for p in paths:
-            in_p = Path(p)
-            out_p = (out_root / f"{in_p.stem}.pdf") if out_root else None
+        for in_p in in_paths:
+            name = f"{in_p.stem}.pdf" if stems.count(in_p.stem) == 1 else f"{in_p.stem}_{in_p.suffix.lstrip('.').lower()}.pdf"
+            out_p = (out_root / name) if out_root else (in_p.with_name(name) if stems.count(in_p.stem) > 1 else None)
             tasks.append(self.convert_file(in_p, out_p))
         return list(await asyncio.gather(*tasks))
 
