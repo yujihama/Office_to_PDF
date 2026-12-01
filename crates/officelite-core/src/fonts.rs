@@ -11,6 +11,7 @@ use rustc_hash::FxHashMap;
 
 use crate::ir::{FamilyId, FontRole, FontSpec};
 use crate::ooxml::classify_font_role;
+use crate::script::{self, Bucket, CjkLang};
 
 /// One face found on disk (not yet loaded).
 struct FaceEntry {
@@ -18,6 +19,8 @@ struct FaceEntry {
     index: u32,
     weight: u16,
     italic: bool,
+    /// Bit `b` set = the face has a glyph for the probe character of script bucket `b`.
+    coverage: u64,
 }
 
 /// A loaded font face with O(1) character -> (glyph, advance) lookup.
@@ -43,6 +46,8 @@ pub struct LoadedFace {
     pub underline_pos: f32,
     pub underline_thick: f32,
     pages: Box<[OnceLock<Box<[(u16, u16); 256]>>]>,
+    /// Shaping engine view of the face, created on first use (complex scripts only).
+    shaper: OnceLock<Option<rustybuzz::Face<'static>>>,
 }
 
 impl LoadedFace {
@@ -83,6 +88,11 @@ impl LoadedFace {
     pub fn glyph_count(&self) -> u16 {
         self.face.number_of_glyphs()
     }
+
+    /// The face prepared for OpenType shaping (GSUB/GPOS), built once.
+    pub fn shaper(&self) -> Option<&rustybuzz::Face<'static>> {
+        self.shaper.get_or_init(|| rustybuzz::Face::from_slice(self.data, self.index)).as_ref()
+    }
 }
 
 /// The font chain used for one combination of (latin family, east-asian family, bold, italic).
@@ -112,7 +122,12 @@ pub struct FontSystem {
     faces: Vec<FaceEntry>,
     by_family: FxHashMap<String, Vec<u16>>,
     loaded: Vec<OnceLock<Option<Arc<LoadedFace>>>>,
+    /// Ranked fallback candidates per (script bucket, style, role, CJK language); computed on demand.
+    fallback: Vec<OnceLock<Vec<u16>>>,
 }
+
+/// Number of distinct fallback cache keys (64 buckets x bold x italic x 3 roles x 4 CJK languages).
+const FALLBACK_KEYS: usize = 64 * 2 * 2 * 3 * 4;
 
 static GLOBAL: OnceLock<Arc<FontSystem>> = OnceLock::new();
 
@@ -220,8 +235,14 @@ fn scan_file(path: &Path) -> Vec<Scanned> {
         if families.is_empty() {
             continue;
         }
+        let mut coverage = 0u64;
+        for (b, ch) in script::PROBES {
+            if face.glyph_index(ch).is_some() {
+                coverage |= 1 << (b as u8);
+            }
+        }
         out.push(Scanned {
-            entry: FaceEntry { path: path.to_path_buf(), index, weight: face.weight().to_number(), italic: face.is_italic() || face.is_oblique() },
+            entry: FaceEntry { path: path.to_path_buf(), index, weight: face.weight().to_number(), italic: face.is_italic() || face.is_oblique(), coverage },
             families,
         });
     }
@@ -260,7 +281,7 @@ fn scan_files(files: &[PathBuf]) -> Vec<Scanned> {
     }
 }
 
-const FONT_CACHE_MAGIC: &str = "officelite-fontcache-v1";
+const FONT_CACHE_MAGIC: &str = "officelite-fontcache-v2";
 
 /// Location of the font index cache, or `None` when caching is disabled / impossible.
 /// `OFFICELITE_FONT_CACHE=off` disables it; any other value is used as the cache file path.
@@ -312,11 +333,12 @@ fn read_font_cache(path: &Path, stamps: &[FileStamp]) -> Option<Vec<Scanned>> {
                 let index = f.next()?.parse::<u32>().ok()?;
                 let weight = f.next()?.parse::<u16>().ok()?;
                 let italic = f.next()? == "1";
+                let coverage = u64::from_str_radix(f.next()?, 16).ok()?;
                 let families: Vec<String> = f.next()?.split('\u{1f}').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
                 if families.is_empty() {
                     return None;
                 }
-                out.push(Scanned { entry: FaceEntry { path: PathBuf::from(path), index, weight, italic }, families });
+                out.push(Scanned { entry: FaceEntry { path: PathBuf::from(path), index, weight, italic, coverage }, families });
             }
             _ => return None,
         }
@@ -342,7 +364,7 @@ fn write_font_cache(path: &Path, stamps: &[FileStamp], scanned: &[Scanned]) {
         while k < scanned.len() && scanned[k].entry.path.to_string_lossy() == st.path {
             let s = &scanned[k];
             let fams: Vec<String> = s.families.iter().map(|f| f.replace(['\t', '\n', '\r', '\u{1f}'], " ")).collect();
-            text.push_str(&format!("C\t{}\t{}\t{}\t{}\n", s.entry.index, s.entry.weight, s.entry.italic as u8, fams.join("\u{1f}")));
+            text.push_str(&format!("C\t{}\t{}\t{}\t{:x}\t{}\n", s.entry.index, s.entry.weight, s.entry.italic as u8, s.entry.coverage, fams.join("\u{1f}")));
             k += 1;
         }
     }
@@ -410,7 +432,8 @@ impl FontSystem {
             faces.push(s.entry);
         }
         let loaded = (0..faces.len()).map(|_| OnceLock::new()).collect();
-        FontSystem { faces, by_family, loaded }
+        let fallback = (0..FALLBACK_KEYS).map(|_| OnceLock::new()).collect();
+        FontSystem { faces, by_family, loaded, fallback }
     }
 
     pub fn face_count(&self) -> usize {
@@ -439,13 +462,26 @@ impl FontSystem {
                     return None;
                 }
                 let is_cjk = face.glyph_index('あ').is_some() || face.glyph_index('一').is_some() || face.glyph_index('한').is_some();
-                let mut ascent = face.ascender() as f32 / upem;
-                let mut descent = -(face.descender() as f32) / upem;
+                // East Asian fonts differ wildly in their "hhea" line metrics (Noto CJK: 1.45 em,
+                // MS Mincho / IPA: 1.0 em) although they are designed on the same 1 em body. Use the
+                // typographic metrics (the em box) for them so every CJK font gets the same line
+                // height as Office's own fonts; other scripts keep the usual line metrics.
+                let typo = if is_cjk {
+                    match (face.typographic_ascender(), face.typographic_descender()) {
+                        (Some(a), Some(d)) if a > 0 && (a as i32 - d as i32) as f32 > upem * 0.8 => {
+                            Some((a as f32 / upem, -(d as f32) / upem, face.typographic_line_gap().unwrap_or(0).max(0) as f32 / upem))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let (mut ascent, mut descent, gap) = typo.unwrap_or((face.ascender() as f32 / upem, -(face.descender() as f32) / upem, (face.line_gap() as f32 / upem).max(0.0)));
                 if ascent <= 0.0 || ascent + descent < 0.5 {
                     ascent = 0.88;
                     descent = 0.12;
                 }
-                let mut line_height = ascent + descent + (face.line_gap() as f32 / upem).max(0.0);
+                let mut line_height = ascent + descent + gap;
                 // Office applies extra leading to East Asian fonts whose metrics have no line gap.
                 if is_cjk && line_height < 1.3 {
                     line_height = 1.3;
@@ -480,6 +516,7 @@ impl FontSystem {
                     underline_pos: um.map(|m| -(m.position as f32) / upem).unwrap_or(0.1),
                     underline_thick: um.map(|m| m.thickness as f32 / upem).filter(|t| *t > 0.0).unwrap_or(0.05),
                     pages: (0..256).map(|_| OnceLock::new()).collect(),
+                    shaper: OnceLock::new(),
                     face,
                 }))
             })
@@ -489,24 +526,6 @@ impl FontSystem {
     /// Faces of an installed family (exact, normalised name).
     fn family_faces(&self, norm: &str) -> Option<&[u16]> {
         self.by_family.get(norm).map(|v| v.as_slice())
-    }
-
-    /// Faces for a requested family: the family itself if installed, otherwise a metric-compatible
-    /// or stylistically close substitute.
-    fn find_family(&self, name: &str) -> Option<&[u16]> {
-        let norm = normalize_family(name);
-        if norm.is_empty() {
-            return None;
-        }
-        if let Some(f) = self.family_faces(&norm) {
-            return Some(f);
-        }
-        for sub in substitutes(&norm) {
-            if let Some(f) = self.family_faces(sub) {
-                return Some(f);
-            }
-        }
-        None
     }
 
     fn first_available(&self, names: &[&str]) -> Option<&[u16]> {
@@ -531,7 +550,8 @@ impl FontSystem {
         None
     }
 
-    fn resolve(&self, latin: &str, ea: &str, role: FontRole, bold: bool, italic: bool) -> ResolvedFont {
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(&self, latin: &str, ea: &str, cs: &str, role: FontRole, bold: bool, italic: bool, lang: CjkLang) -> ResolvedFont {
         let mut out = ResolvedFont { faces: Vec::with_capacity(5), synth_bold: Vec::with_capacity(5), synth_italic: Vec::with_capacity(5) };
         let push = |out: &mut ResolvedFont, faces: Option<&[u16]>| {
             if let Some((f, sb, si)) = faces.and_then(|fs| self.pick_style(fs, bold, italic)) {
@@ -550,10 +570,13 @@ impl FontSystem {
             role
         };
         if !latin.is_empty() {
-            push(&mut out, self.find_family(latin));
+            push(&mut out, self.find_family_lang(latin, lang));
         }
         if !ea.is_empty() {
-            push(&mut out, self.find_family(ea));
+            push(&mut out, self.find_family_lang(ea, lang));
+        }
+        if !cs.is_empty() {
+            push(&mut out, self.find_family_lang(cs, lang));
         }
         if latin.is_empty() || out.faces.is_empty() {
             push(
@@ -565,16 +588,12 @@ impl FontSystem {
                 }),
             );
         }
+        // Default East Asian font for the document language (Han characters look different in
+        // Japanese, Simplified / Traditional Chinese and Korean fonts).
         if role == FontRole::Serif {
-            push(&mut out, self.first_available(CJK_SERIF));
+            push(&mut out, self.first_available(cjk_serif(lang)));
         }
-        push(&mut out, self.first_available(CJK_SANS));
-        for name in LAST_RESORT {
-            if out.faces.len() >= 7 {
-                break;
-            }
-            push(&mut out, self.family_faces(name));
-        }
+        push(&mut out, self.first_available(cjk_sans(lang)));
         if out.faces.is_empty() {
             // Nothing matched any known name: take whatever font exists.
             for id in 0..self.faces.len() as u16 {
@@ -587,6 +606,170 @@ impl FontSystem {
             }
         }
         out
+    }
+
+    /// Like `find_family`, but substitutes for generic East Asian names follow the document language.
+    fn find_family_lang(&self, name: &str, lang: CjkLang) -> Option<&[u16]> {
+        let norm = normalize_family(name);
+        if norm.is_empty() {
+            return None;
+        }
+        if let Some(f) = self.family_faces(&norm) {
+            return Some(f);
+        }
+        let subs = substitutes(&norm);
+        // Names like "Noto Sans CJK" variants or unknown CJK families map to the Japanese lists;
+        // re-target them when the document is Chinese / Korean.
+        if lang != CjkLang::Ja {
+            match subs.first() {
+                Some(&"noto sans cjk jp") => return self.first_available(cjk_sans(lang)),
+                Some(&"noto serif cjk jp") => return self.first_available(cjk_serif(lang)),
+                _ => {}
+            }
+        }
+        subs.iter().find_map(|s| self.family_faces(s))
+    }
+
+    /// Ranked fallback faces for a script bucket (best first), cached per process.
+    fn fallback_candidates(&self, bucket: Bucket, bold: bool, italic: bool, role: FontRole, lang: CjkLang) -> &[u16] {
+        let key = (((bucket as usize * 2 + bold as usize) * 2 + italic as usize) * 3 + role as usize) * 4 + lang as usize;
+        self.fallback[key].get_or_init(|| {
+            let bit = 1u64 << (bucket as u8);
+            let preferred = preferred_families(bucket, role, lang);
+            let target = if bold { 700i32 } else { 400 };
+            let mut scored: Vec<(i64, u16)> = Vec::new();
+            for (id, e) in self.faces.iter().enumerate() {
+                if e.coverage & bit == 0 {
+                    continue;
+                }
+                let names: Vec<&str> = self.by_family.iter().filter(|(_, ids)| ids.contains(&(id as u16))).map(|(n, _)| n.as_str()).collect();
+                let rank = names.iter().filter_map(|n| preferred.iter().position(|p| p == n)).min();
+                let generic = names.iter().any(|n| {
+                    let serif = n.contains("serif") || n.contains("mincho") || n.contains("明朝") || n.contains("naskh");
+                    let mono = n.contains("mono");
+                    match role {
+                        FontRole::Serif => serif,
+                        FontRole::Mono => mono,
+                        FontRole::Sans => !serif && !mono,
+                    }
+                });
+                let noto = names.iter().any(|n| n.starts_with("noto"));
+                let odd = names.iter().any(|n| n.contains("display") || n.contains("ui") || n.contains("looped") || n.contains("slanted") || n.contains("unifont") || n.contains("emoji"));
+                let score = rank.map(|r| r as i64).unwrap_or(1000)
+                    + if generic { 0 } else { 300 }
+                    + if noto { 0 } else { 100 }
+                    + if odd { 2000 } else { 0 }
+                    + if e.italic != italic { 500 } else { 0 }
+                    + (e.weight as i32 - target).abs() as i64 / 10;
+                scored.push((score, id as u16));
+            }
+            scored.sort();
+            scored.truncate(8);
+            scored.into_iter().map(|(_, id)| id).collect()
+        })
+    }
+
+    /// A face that can display `ch` when the requested fonts cannot. Returns (face, synth_bold, synth_italic).
+    pub fn fallback_for(&self, ch: char, bold: bool, italic: bool, role: FontRole, lang: CjkLang) -> Option<(Arc<LoadedFace>, bool, bool)> {
+        let style = |f: Arc<LoadedFace>| {
+            let sb = bold && f.weight < 600;
+            let si = italic && !f.italic;
+            (f, sb, si)
+        };
+        if let Some(b) = script::bucket(ch) {
+            for &id in self.fallback_candidates(b, bold, italic, role, lang) {
+                if let Some(f) = self.load(id) {
+                    if f.glyph(ch).0 != 0 {
+                        return Some(style(f));
+                    }
+                }
+            }
+        }
+        // Rare characters: try the broad-coverage fonts.
+        for name in LAST_RESORT {
+            if let Some(fs) = self.family_faces(name) {
+                if let Some((f, sb, si)) = self.pick_style(fs, bold, italic) {
+                    if f.glyph(ch).0 != 0 {
+                        return Some((f, sb, si));
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Preferred fallback families per script, best first (normalised names).
+fn preferred_families(bucket: Bucket, role: FontRole, lang: CjkLang) -> &'static [&'static str] {
+    use Bucket::*;
+    let serif = role == FontRole::Serif;
+    match bucket {
+        Latin | LatinExt | Vietnamese | Greek | Cyrillic => match role {
+            FontRole::Serif => LATIN_SERIF,
+            FontRole::Mono => LATIN_MONO,
+            FontRole::Sans => LATIN_SANS,
+        },
+        Arabic if serif => &["noto naskh arabic", "noto serif arabic", "amiri", "traditional arabic", "times new roman", "dejavu sans"],
+        Arabic => &["noto sans arabic", "noto naskh arabic", "noto kufi arabic", "arial", "tahoma", "segoe ui", "dejavu sans", "freeserif"],
+        Hebrew if serif => &["noto serif hebrew", "david", "times new roman", "noto sans hebrew", "freeserif"],
+        Hebrew => &["noto sans hebrew", "arial", "tahoma", "dejavu sans", "noto serif hebrew", "freesans"],
+        Thai if serif => &["noto serif thai", "tlwg typo", "norasi", "noto sans thai"],
+        Thai => &["noto sans thai", "noto sans thai ui", "loma", "garuda", "tahoma", "noto serif thai"],
+        Devanagari => if serif { &["noto serif devanagari", "noto sans devanagari", "mangal"] } else { &["noto sans devanagari", "mangal", "noto serif devanagari"] },
+        Bengali => if serif { &["noto serif bengali", "noto sans bengali"] } else { &["noto sans bengali", "vrinda", "noto serif bengali"] },
+        Tamil => if serif { &["noto serif tamil", "noto sans tamil"] } else { &["noto sans tamil", "latha", "noto serif tamil"] },
+        Telugu => &["noto sans telugu", "gautami", "noto serif telugu"],
+        Kannada => &["noto sans kannada", "tunga", "noto serif kannada"],
+        Malayalam => &["noto sans malayalam", "kartika", "noto serif malayalam"],
+        Gujarati => &["noto sans gujarati", "shruti", "noto serif gujarati"],
+        Gurmukhi => &["noto sans gurmukhi", "raavi", "noto serif gurmukhi"],
+        Oriya => &["noto sans oriya", "kalinga", "noto serif oriya"],
+        Sinhala => &["noto sans sinhala", "iskoola pota", "noto serif sinhala"],
+        Khmer => &["noto sans khmer", "khmer ui", "noto serif khmer"],
+        Lao => &["noto sans lao", "lao ui", "noto serif lao"],
+        Myanmar => &["noto sans myanmar", "myanmar text", "noto serif myanmar"],
+        Tibetan => &["noto serif tibetan", "microsoft himalaya"],
+        Georgian => &["noto sans georgian", "sylfaen", "noto serif georgian", "dejavu sans"],
+        Armenian => &["noto sans armenian", "sylfaen", "noto serif armenian", "dejavu sans"],
+        Ethiopic => &["noto sans ethiopic", "nyala", "noto serif ethiopic"],
+        Syriac => &["noto sans syriac", "estrangelo edessa"],
+        Thaana => &["noto sans thaana", "mv boli"],
+        Mongolian => &["noto sans mongolian", "mongolian baiti"],
+        Hangul => if serif { cjk_serif(CjkLang::Ko) } else { cjk_sans(CjkLang::Ko) },
+        Han | Kana | Bopomofo | CjkSymbols | Fullwidth | Enclosed => if serif { cjk_serif(lang) } else { cjk_sans(lang) },
+        Math => &["noto sans math", "cambria math", "stix two math", "dejavu sans", "freeserif"],
+        Arrows | Dingbats | MiscSymbols | Geometric | BoxDrawing => &["dejavu sans", "noto sans symbols2", "noto sans symbols", "segoe ui symbol", "freeserif"],
+        Emoji => &["noto sans symbols2", "noto sans symbols", "segoe ui emoji", "dejavu sans"],
+        Currency | Letterlike | Punctuation => &["dejavu sans", "noto sans", "freesans"],
+    }
+}
+
+/// Sans-serif East Asian fonts in order of preference for a language.
+fn cjk_sans(lang: CjkLang) -> &'static [&'static str] {
+    match lang {
+        CjkLang::Ja => CJK_SANS,
+        CjkLang::ZhHans => &[
+            "noto sans cjk sc", "noto sans sc", "source han sans sc", "source han sans cn", "microsoft yahei", "微软雅黑", "pingfang sc", "dengxian", "等线", "wenquanyi micro hei",
+            "wenquanyi zen hei", "droid sans fallback", "noto sans cjk jp", "unifont",
+        ],
+        CjkLang::ZhHant => &[
+            "noto sans cjk tc", "noto sans tc", "noto sans cjk hk", "source han sans tc", "source han sans tw", "microsoft jhenghei", "微軟正黑體", "pingfang tc",
+            "noto sans cjk sc", "wenquanyi zen hei", "droid sans fallback", "noto sans cjk jp", "unifont",
+        ],
+        CjkLang::Ko => &[
+            "noto sans cjk kr", "noto sans kr", "source han sans kr", "source han sans k", "malgun gothic", "맑은 고딕", "nanumgothic", "나눔고딕", "apple sd gothic neo", "gulim",
+            "wenquanyi zen hei", "noto sans cjk jp", "unifont",
+        ],
+    }
+}
+
+/// Serif (Mincho / Song / Myeongjo) East Asian fonts in order of preference for a language.
+fn cjk_serif(lang: CjkLang) -> &'static [&'static str] {
+    match lang {
+        CjkLang::Ja => CJK_SERIF,
+        CjkLang::ZhHans => &["noto serif cjk sc", "noto serif sc", "source han serif sc", "source han serif cn", "simsun", "宋体", "songti sc", "ar pl uming cn", "noto sans cjk sc", "wenquanyi zen hei"],
+        CjkLang::ZhHant => &["noto serif cjk tc", "noto serif tc", "source han serif tc", "pmingliu", "新細明體", "mingliu", "ar pl uming tw", "noto sans cjk tc", "wenquanyi zen hei"],
+        CjkLang::Ko => &["noto serif cjk kr", "noto serif kr", "source han serif kr", "batang", "바탕", "nanummyeongjo", "noto sans cjk kr"],
     }
 }
 
@@ -751,22 +934,71 @@ fn substitutes(norm: &str) -> &'static [&'static str] {
     }
 }
 
-/// Per-conversion font state: interned family names and resolved font chains.
-/// Not shared between threads, so no locking is needed on the text-measuring hot path.
+/// A face as used in one document, with the synthetic styles to apply when drawing it.
+#[derive(Clone)]
+pub struct FaceSlot {
+    pub face: Arc<LoadedFace>,
+    pub synth_bold: bool,
+    pub synth_italic: bool,
+}
+
+/// Per-conversion font state: interned family names, resolved font chains and the per-character
+/// fallback cache. Not shared between threads, so the text-measuring hot path needs no locking.
 pub struct FontCtx {
     sys: Arc<FontSystem>,
     names: Vec<String>,
     name_ids: FxHashMap<String, u16>,
     cache: FxHashMap<u64, u32>,
     resolved: Vec<Arc<ResolvedFont>>,
+    /// For every resolved chain: its faces as indices into `faces`, plus (bold, italic, role).
+    chains: Vec<(Vec<u32>, bool, bool, FontRole)>,
     last: Option<(u64, u32)>,
-    /// Scratch buffer recycled by the paragraph layout.
+    /// All faces used by this document (index = "slot").
+    faces: Vec<FaceSlot>,
+    face_index: FxHashMap<(u16, bool, bool), u32>,
+    /// Fallback result per (character, chain): slot or `u32::MAX` for "no font has it".
+    fallback: FxHashMap<(char, u32), u32>,
+    cjk: CjkLang,
+    /// Scratch buffers recycled by the paragraph layout.
     pub(crate) scratch_items: Vec<crate::text::Item>,
+    pub(crate) scratch_lines: crate::text::LineScratch,
 }
 
 impl FontCtx {
     pub fn new(sys: Arc<FontSystem>) -> FontCtx {
-        FontCtx { sys, names: vec![String::new()], name_ids: FxHashMap::default(), cache: FxHashMap::default(), resolved: Vec::new(), last: None, scratch_items: Vec::new() }
+        FontCtx {
+            sys,
+            names: vec![String::new()],
+            name_ids: FxHashMap::default(),
+            cache: FxHashMap::default(),
+            resolved: Vec::new(),
+            chains: Vec::new(),
+            last: None,
+            faces: Vec::new(),
+            face_index: FxHashMap::default(),
+            fallback: FxHashMap::default(),
+            cjk: CjkLang::Ja,
+            scratch_items: Vec::new(),
+            scratch_lines: Default::default(),
+        }
+    }
+
+    /// Language used to choose glyph styles for Han characters (Japanese by default).
+    pub fn set_cjk_lang(&mut self, lang: CjkLang) {
+        if lang != self.cjk {
+            self.cjk = lang;
+            self.cache.clear();
+            self.last = None;
+            self.fallback.clear();
+        }
+    }
+
+    pub fn cjk_lang(&self) -> CjkLang {
+        self.cjk
+    }
+
+    pub fn system(&self) -> &Arc<FontSystem> {
+        &self.sys
     }
 
     /// Intern a font family name. Empty names map to `FamilyId(0)` ("unspecified").
@@ -791,40 +1023,130 @@ impl FontCtx {
         self.names.get(id.0 as usize).map(|s| s.as_str()).unwrap_or("")
     }
 
-    /// Resolve the font chain for a spec (cached).
+    fn slot_of(&mut self, face: &Arc<LoadedFace>, sb: bool, si: bool) -> u32 {
+        if let Some(&i) = self.face_index.get(&(face.id, sb, si)) {
+            return i;
+        }
+        self.faces.push(FaceSlot { face: face.clone(), synth_bold: sb, synth_italic: si });
+        let i = (self.faces.len() - 1) as u32;
+        self.face_index.insert((face.id, sb, si), i);
+        i
+    }
+
+    /// Resolve the font chain for a spec (cached) and return its index.
     #[inline]
-    pub fn resolve(&mut self, spec: &FontSpec) -> Arc<ResolvedFont> {
-        let key = (spec.latin.0 as u64) | ((spec.ea.0 as u64) << 16) | ((spec.role as u64) << 32) | ((spec.bold as u64) << 34) | ((spec.italic as u64) << 35);
+    pub fn resolve_idx(&mut self, spec: &FontSpec) -> u32 {
+        let key = (spec.latin.0 as u64) | ((spec.ea.0 as u64) << 16) | ((spec.cs.0 as u64) << 32) | ((spec.role as u64) << 48) | ((spec.bold as u64) << 50) | ((spec.italic as u64) << 51);
         if let Some((k, i)) = self.last {
             if k == key {
-                return self.resolved[i as usize].clone();
+                return i;
             }
         }
         let idx = match self.cache.get(&key) {
             Some(&i) => i,
             None => {
-                let r = self.sys.resolve(&self.names[spec.latin.0 as usize], &self.names[spec.ea.0 as usize], spec.role, spec.bold, spec.italic);
+                let r = self.sys.resolve(
+                    &self.names[spec.latin.0 as usize],
+                    &self.names[spec.ea.0 as usize],
+                    &self.names[spec.cs.0 as usize],
+                    spec.role,
+                    spec.bold,
+                    spec.italic,
+                    self.cjk,
+                );
+                let slots: Vec<u32> = (0..r.faces.len()).map(|i| self.slot_of(&r.faces[i].clone(), r.synth_bold[i], r.synth_italic[i])).collect();
+                let role = if spec.latin.0 != 0 { classify_font_role(&self.names[spec.latin.0 as usize]) } else { spec.role };
                 self.resolved.push(Arc::new(r));
+                self.chains.push((slots, spec.bold, spec.italic, role));
                 let i = (self.resolved.len() - 1) as u32;
                 self.cache.insert(key, i);
                 i
             }
         };
         self.last = Some((key, idx));
-        self.resolved[idx as usize].clone()
+        idx
     }
 
-    /// Advance width of `text` in points (per-character font fallback applied).
+    /// Resolve the font chain for a spec (cached).
+    #[inline]
+    pub fn resolve(&mut self, spec: &FontSpec) -> Arc<ResolvedFont> {
+        let i = self.resolve_idx(spec);
+        self.resolved[i as usize].clone()
+    }
+
+    /// Slot of the first face of a resolved chain.
+    #[inline]
+    pub fn chain_first_slot(&self, chain: u32) -> Option<u32> {
+        self.chains.get(chain as usize).and_then(|c| c.0.first()).copied()
+    }
+
+    /// First face of a resolved chain.
+    pub fn chain_first(&self, chain: u32) -> Option<Arc<LoadedFace>> {
+        self.chains.get(chain as usize).and_then(|c| c.0.first()).map(|&s| self.faces[s as usize].face.clone())
+    }
+
+    /// Face slot table of this document.
+    #[inline]
+    pub fn slot(&self, slot: u32) -> &FaceSlot {
+        &self.faces[slot as usize]
+    }
+
+    /// Glyph for a character: `(slot, glyph id, advance in font units)`. Searches the chain of
+    /// `chain` first, then a script-specific fallback font. Glyph id 0 = nothing can show it.
+    #[inline]
+    pub fn glyph(&mut self, chain: u32, ch: char) -> (u32, u16, u16) {
+        let slots = &self.chains[chain as usize].0;
+        for &s in slots {
+            let (g, a) = self.faces[s as usize].face.glyph(ch);
+            if g != 0 {
+                return (s, g, a);
+            }
+        }
+        self.glyph_fallback(chain, ch)
+    }
+
+    #[cold]
+    fn glyph_fallback(&mut self, chain: u32, ch: char) -> (u32, u16, u16) {
+        let first = self.chains[chain as usize].0.first().copied();
+        let notdef = |ctx: &FontCtx| match first {
+            Some(s) => (s, 0u16, ctx.faces[s as usize].face.advance(0)),
+            None => (0, 0, 0),
+        };
+        if ch.is_whitespace() || (ch as u32) < 0x20 {
+            return notdef(self);
+        }
+        let slot = match self.fallback.get(&(ch, chain)) {
+            Some(&s) => s,
+            None => {
+                let (_, bold, italic, role) = self.chains[chain as usize];
+                let s = match self.sys.fallback_for(ch, bold, italic, role, self.cjk) {
+                    Some((f, sb, si)) => self.slot_of(&f, sb, si),
+                    None => u32::MAX,
+                };
+                self.fallback.insert((ch, chain), s);
+                s
+            }
+        };
+        if slot == u32::MAX || self.faces.is_empty() {
+            return notdef(self);
+        }
+        let (g, a) = self.faces[slot as usize].face.glyph(ch);
+        (slot, g, a)
+    }
+
+    /// Advance width of `text` in points (per-character font fallback applied, no shaping).
     pub fn measure(&mut self, text: &str, spec: &FontSpec) -> f32 {
-        let rf = self.resolve(spec);
+        let chain = self.resolve_idx(spec);
         let size = crate::text::effective_size(spec);
         let mut w = 0.0f32;
         for ch in text.chars() {
-            if crate::text::is_ignorable(ch) {
+            if crate::text::is_ignorable(ch) || crate::script::is_mark(ch) {
                 continue;
             }
-            let (slot, _, adv) = rf.lookup(crate::text::map_char(ch));
-            w += adv as f32 / rf.faces[slot as usize].upem * size;
+            let (slot, _, adv) = self.glyph(chain, crate::text::map_char(ch));
+            if let Some(f) = self.faces.get(slot as usize) {
+                w += adv as f32 / f.face.upem * size;
+            }
         }
         w
     }

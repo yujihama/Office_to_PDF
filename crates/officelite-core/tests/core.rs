@@ -344,3 +344,149 @@ fn output_is_deterministic() {
     let b = render(&mut ctx);
     assert_eq!(a, b, "identical input must give byte-identical PDFs");
 }
+
+// ---------------------------------------------------------------- multilingual text
+
+fn has_family(part: &str) -> bool {
+    FontSystem::global().families().iter().any(|f| f.contains(part))
+}
+
+fn layout_one(ctx: &mut FontCtx, text: &str, dir: officelite_core::ir::TextDir, width: f32) -> officelite_core::text::ParaLayout {
+    let para = Paragraph { dir, ..Paragraph::simple(text, FontSpec::sized(12.0), HAlign::Left) };
+    layout_paragraph(ctx, &para, width, 1.0, true)
+}
+
+#[test]
+fn arabic_is_shaped_and_laid_out_right_to_left() {
+    let Some(mut ctx) = ctx() else { return };
+    if !has_family("arabic") && !has_family("dejavu sans") {
+        return;
+    }
+    let lay = layout_one(&mut ctx, "مرحبا بالعالم", officelite_core::ir::TextDir::Rtl, 300.0);
+    assert_eq!(lay.lines.len(), 1);
+    let runs = &lay.lines[0].runs;
+    assert!(runs.iter().all(|r| r.shaped.as_ref().map(|s| s.rtl).unwrap_or(false)), "Arabic must go through the shaping engine as RTL");
+    assert!(runs.iter().all(|r| r.glyphs.iter().all(|g| *g != 0)), "every Arabic letter must have a glyph");
+    // Contextual forms: the two occurrences of "ل" (lam) in different positions use different glyphs,
+    // so the number of distinct glyphs is larger than in an unshaped mapping would suggest; at least
+    // check that the text keeps reading order and the line is right aligned (start = right).
+    let text: String = runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().concat();
+    assert!(text.contains("مرحبا") && text.contains("بالعالم"));
+    let right = runs.iter().map(|r| r.x + r.width).fold(0.0, f32::max);
+    assert!((right - 300.0).abs() < 0.5, "RTL paragraph must start at the right edge, ends at {}", right);
+    // Reading order: the first word is drawn to the right of the second one (when they ended up in
+    // separate runs; inside one RTL run the glyphs themselves are in visual order).
+    let run_of = |w: &str| runs.iter().position(|r| r.text.contains(w)).unwrap();
+    let (a, b) = (run_of("مرحبا"), run_of("بالعالم"));
+    if a != b {
+        assert!(runs[a].x > runs[b].x);
+    } else {
+        assert!(runs[a].text.starts_with("مرحبا"), "run text is kept in reading order");
+    }
+}
+
+#[test]
+fn mixed_direction_keeps_latin_and_numbers_left_to_right() {
+    let Some(mut ctx) = ctx() else { return };
+    if !has_family("hebrew") && !has_family("dejavu sans") {
+        return;
+    }
+    let lay = layout_one(&mut ctx, "שלום ABC 123 עולם", officelite_core::ir::TextDir::Rtl, 400.0);
+    let runs = &lay.lines[0].runs;
+    let pos = |w: &str| runs.iter().find(|r| r.text.contains(w)).map(|r| r.x).unwrap_or_else(|| panic!("{} missing in {:?}", w, runs));
+    // UAX #9: "ABC 123" forms one left-to-right sequence inside the right-to-left line, so the
+    // visual order from left to right is: עולם, ABC 123, שלום.
+    assert!(pos("שלום") > pos("123"));
+    assert!(pos("123") >= pos("ABC"));
+    assert!(pos("ABC") > pos("עולם"));
+    let ltr = runs.iter().find(|r| r.text.contains("ABC")).unwrap();
+    if ltr.text.contains("123") {
+        assert!(ltr.text.find("ABC") < ltr.text.find("123"), "the LTR sequence keeps its internal order");
+    }
+    let abc = runs.iter().find(|r| r.text.contains("ABC")).unwrap();
+    assert!(abc.shaped.as_ref().map(|s| !s.rtl).unwrap_or(true), "Latin inside RTL text stays left-to-right");
+}
+
+#[test]
+fn indic_and_thai_are_shaped() {
+    let Some(mut ctx) = ctx() else { return };
+    if has_family("devanagari") {
+        let lay = layout_one(&mut ctx, "क्षत्रिय", officelite_core::ir::TextDir::Ltr, 300.0);
+        let runs = &lay.lines[0].runs;
+        let glyphs: usize = runs.iter().map(|r| r.glyphs.len()).sum();
+        // 8 code points; conjuncts (क्ष, त्र) collapse into fewer glyphs.
+        assert!(glyphs < "क्षत्रिय".chars().count(), "Devanagari conjuncts must be formed (got {} glyphs)", glyphs);
+        assert!(runs.iter().all(|r| r.shaped.is_some()));
+    }
+    if has_family("thai") {
+        let lay = layout_one(&mut ctx, "สวัสดีครับ ยินดีต้อนรับ", officelite_core::ir::TextDir::Ltr, 1000.0);
+        assert!(lay.lines[0].runs.iter().any(|r| r.shaped.is_some()));
+        assert!(lay.lines[0].runs.iter().all(|r| r.glyphs.iter().all(|g| *g != 0)));
+    }
+}
+
+#[test]
+fn every_script_finds_a_font() {
+    let Some(mut ctx) = ctx() else { return };
+    // Only scripts for which some installed font has glyphs are checked.
+    let samples = [
+        ("Ж", "dejavu"),
+        ("Ω", "dejavu"),
+        ("ễ", "liberation"),
+        ("中文", "cjk"),
+        ("한국어", "cjk"),
+        ("ไทย", "thai"),
+        ("ქართ", "georgian"),
+        ("Հայ", "armenian"),
+        ("አማ", "ethiopic"),
+        ("ខ្មែរ", "khmer"),
+        ("বাংলা", "bengali"),
+        ("தமிழ்", "tamil"),
+        ("→✓★", "dejavu"),
+    ];
+    for (text, family) in samples {
+        if !has_family(family) {
+            continue;
+        }
+        let lay = layout_one(&mut ctx, text, officelite_core::ir::TextDir::Auto, 500.0);
+        for r in &lay.lines[0].runs {
+            assert!(r.glyphs.iter().all(|g| *g != 0), "{:?} rendered with missing glyphs (font {})", text, r.face.ps_name);
+        }
+    }
+}
+
+#[test]
+fn han_glyph_style_follows_the_document_language() {
+    let Some(mut ctx) = ctx() else { return };
+    if !(has_family("noto sans cjk sc") && has_family("noto sans cjk jp")) {
+        return;
+    }
+    use officelite_core::script::CjkLang;
+    let face_for = |ctx: &mut FontCtx, lang: CjkLang| {
+        ctx.set_cjk_lang(lang);
+        let lay = layout_one(ctx, "骨直角", officelite_core::ir::TextDir::Auto, 500.0);
+        lay.lines[0].runs[0].face.ps_name.to_lowercase()
+    };
+    assert!(face_for(&mut ctx, CjkLang::Ja).contains("jp"));
+    assert!(face_for(&mut ctx, CjkLang::ZhHans).contains("sc"));
+    assert!(face_for(&mut ctx, CjkLang::ZhHant).contains("tc"));
+    assert!(face_for(&mut ctx, CjkLang::Ko).contains("kr"));
+}
+
+#[test]
+fn shaped_text_survives_pdf_output() {
+    let Some(mut ctx) = ctx() else { return };
+    let mut out = Vec::new();
+    let mut pdf = PdfWriter::new(&mut out, PdfOptions { compress_level: 0, title: None });
+    let mut page = Page::new(400.0, 200.0);
+    for (i, (t, dir)) in [("مرحبا بالعالم 2026", officelite_core::ir::TextDir::Rtl), ("नमस्ते दुनिया", officelite_core::ir::TextDir::Ltr), ("שלום English", officelite_core::ir::TextDir::Auto)].into_iter().enumerate() {
+        let para = Paragraph { dir, ..Paragraph::simple(t, FontSpec::sized(12.0), HAlign::Left) };
+        page.cmds.push(Cmd::TextBox(Box::new(TextBox::new(10.0, 10.0 + i as f32 * 40.0, 380.0, 40.0, vec![para]))));
+    }
+    pdf.add_page(&page, &mut ctx);
+    pdf.finish().unwrap();
+    check_pdf_structure(&out);
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("] TJ"), "shaped runs are positioned glyph by glyph");
+    assert!(!text.contains("Ts [<") || text.contains("0 Ts"), "text rise must be reset after marks");
+}

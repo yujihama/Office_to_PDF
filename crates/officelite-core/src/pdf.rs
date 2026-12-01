@@ -36,8 +36,8 @@ struct PdfFont {
     remap: GlyphRemapper,
     /// Original glyph id for every new glyph id.
     olds: Vec<u16>,
-    /// A character that maps to each new glyph id (for ToUnicode).
-    chars: Vec<char>,
+    /// The text each new glyph id stands for (ToUnicode); empty = no mapping.
+    chars: Vec<String>,
     obj: u32,
 }
 
@@ -232,7 +232,7 @@ impl<W: Write> PdfWriter<W> {
             return i;
         }
         let obj = self.alloc();
-        self.fonts.push(PdfFont { face: face.clone(), remap: GlyphRemapper::new(), olds: vec![0], chars: vec!['\u{FFFD}'], obj });
+        self.fonts.push(PdfFont { face: face.clone(), remap: GlyphRemapper::new(), olds: vec![0], chars: vec![String::new()], obj });
         let i = self.fonts.len() - 1;
         self.font_by_face.insert(face.id, i);
         i
@@ -433,13 +433,12 @@ impl<W: Write> PdfWriter<W> {
             // ToUnicode
             let mut cmap = String::with_capacity(256 + f.chars.len() * 16);
             cmap.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
-            let entries: Vec<(usize, char)> = f.chars.iter().copied().enumerate().skip(1).collect();
+            let entries: Vec<(usize, &str)> = f.chars.iter().enumerate().skip(1).filter(|(_, t)| !t.is_empty()).map(|(i, t)| (i, t.as_str())).collect();
             for chunk in entries.chunks(100) {
                 cmap.push_str(&format!("{} beginbfchar\n", chunk.len()));
-                for (gid, ch) in chunk {
+                for (gid, text) in chunk {
                     cmap.push_str(&format!("<{:04X}> <", gid));
-                    let mut b = [0u16; 2];
-                    for u in ch.encode_utf16(&mut b) {
+                    for u in text.encode_utf16() {
                         cmap.push_str(&format!("{:04X}", u));
                     }
                     cmap.push_str(">\n");
@@ -902,6 +901,16 @@ impl<'a, W: Write> Canvas<'a, W> {
                 self.st.dash = Dash::Solid;
             }
         }
+        // Left-to-right complex scripts (Indic, Thai, ...) may reorder or merge characters: give
+        // readers the exact reading-order text. Right-to-left runs are left alone: PDF readers
+        // apply the bidi algorithm to visually ordered glyphs themselves (as with LibreOffice output),
+        // and tagging them would reverse the text a second time.
+        let actual_text = run.shaped.as_ref().map(|s| !s.rtl).unwrap_or(false);
+        if actual_text {
+            self.buf.extend_from_slice(b"/Span << /ActualText ");
+            self.buf.extend_from_slice(pdf_text_string(&run.text).as_bytes());
+            self.buf.extend_from_slice(b" >> BDC ");
+        }
         self.buf.extend_from_slice(b"BT ");
         if self.st.font != (fi, run.size) {
             self.buf.extend_from_slice(b"/F");
@@ -925,20 +934,85 @@ impl<'a, W: Write> Canvas<'a, W> {
         self.buf.extend_from_slice(if run.synth_italic { b"1 0 0.21 -1 " } else { b"1 0 0 -1 " });
         put(&mut self.buf, rx);
         put(&mut self.buf, ry);
-        self.buf.extend_from_slice(b"Tm <");
+        self.buf.extend_from_slice(b"Tm ");
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
         let font = &mut self.w.fonts[fi];
-        let mut chars = run.text.chars();
-        for &g in &run.glyphs {
-            let ch = chars.next().unwrap_or('\u{FFFD}');
+        let hex = |buf: &mut Vec<u8>, new: u16| {
+            buf.push(b'<');
+            buf.extend_from_slice(&[HEX[(new >> 12) as usize & 15], HEX[(new >> 8) as usize & 15], HEX[(new >> 4) as usize & 15], HEX[new as usize & 15]]);
+            buf.push(b'>');
+        };
+        let record = |font: &mut PdfFont, g: u16, text: &str| -> u16 {
             let new = font.remap.remap(g);
             if new as usize == font.olds.len() {
                 font.olds.push(g);
-                font.chars.push(ch);
+                font.chars.push(text.to_string());
+            } else if font.chars[new as usize].is_empty() && !text.is_empty() {
+                font.chars[new as usize] = text.to_string();
             }
-            self.buf.extend_from_slice(&[HEX[(new >> 12) as usize & 15], HEX[(new >> 8) as usize & 15], HEX[(new >> 4) as usize & 15], HEX[new as usize & 15]]);
+            new
+        };
+        match &run.shaped {
+            None => {
+                // Simple text: one glyph per character, advances straight from the font.
+                let mut chars = run.text.chars();
+                let mut tmp = [0u8; 4];
+                self.buf.push(b'<');
+                for &g in &run.glyphs {
+                    let ch = chars.next().unwrap_or('\u{FFFD}');
+                    let new = record(font, g, ch.encode_utf8(&mut tmp));
+                    self.buf.extend_from_slice(&[HEX[(new >> 12) as usize & 15], HEX[(new >> 8) as usize & 15], HEX[(new >> 4) as usize & 15], HEX[new as usize & 15]]);
+                }
+                self.buf.extend_from_slice(b"> Tj ET\n");
+            }
+            Some(sh) => {
+                // Shaped text: place every glyph where the shaping engine put it. Horizontal
+                // corrections go into the TJ array, vertical ones (marks) use the text rise.
+                let upem = run.face.upem;
+                let size = run.size;
+                let (mut pen, mut cur, mut rise) = (0.0f32, 0.0f32, 0.0f32);
+                self.buf.push(b'[');
+                for (i, &g) in run.glyphs.iter().enumerate() {
+                    let [adv, dx, dy] = sh.pos.get(i).copied().unwrap_or([0.0; 3]);
+                    let (a, b) = sh.map.get(i).copied().unwrap_or((0, 0));
+                    let text = run.text.get(a as usize..b as usize).unwrap_or("");
+                    // PDF readers reverse right-to-left text character by character, so a ligature
+                    // (e.g. lam-alef) must map to its characters in visual order.
+                    let rev: String;
+                    let text = if sh.rtl && text.chars().nth(1).is_some() {
+                        rev = text.chars().rev().collect();
+                        rev.as_str()
+                    } else {
+                        text
+                    };
+                    let new = record(font, g, text);
+                    if (dy - rise).abs() > 0.01 {
+                        self.buf.extend_from_slice(b"] TJ ");
+                        put(&mut self.buf, dy);
+                        self.buf.extend_from_slice(b"Ts [");
+                        rise = dy;
+                    }
+                    let target = pen + dx;
+                    let delta = target - cur;
+                    if delta.abs() > 0.005 {
+                        put_num(&mut self.buf, -delta * 1000.0 / size, 1);
+                    }
+                    hex(&mut self.buf, new);
+                    // Advance the viewer will apply: the width written to the font's /W array.
+                    let w1000 = (run.face.advance(g) as f32 * 1000.0 / upem).round();
+                    cur = target + w1000 * size / 1000.0;
+                    pen += adv;
+                }
+                self.buf.extend_from_slice(b"] TJ ");
+                if rise != 0.0 {
+                    self.buf.extend_from_slice(b"0 Ts ");
+                }
+                self.buf.extend_from_slice(b"ET\n");
+            }
         }
-        self.buf.extend_from_slice(b"> Tj ET\n");
+        if actual_text {
+            self.buf.extend_from_slice(b"EMC\n");
+        }
 
         if run.underline || run.strike {
             let t = (run.size * 0.055).max(0.4);

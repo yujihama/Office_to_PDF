@@ -21,6 +21,7 @@ pub mod numfmt;
 pub mod ooxml;
 pub mod pdf;
 pub mod pptx;
+pub mod script;
 pub mod text;
 pub mod xlsx;
 pub mod zip;
@@ -105,11 +106,14 @@ pub struct Options {
     pub max_pages: usize,
     /// Largest accepted size of a single unpacked part in bytes (zip-bomb guard).
     pub max_part_size: u64,
+    /// Language used to choose glyph styles for Chinese characters shared by Chinese, Japanese and
+    /// Korean (BCP-47 tag such as `ja`, `zh-CN`, `zh-TW`, `ko`). `None` = detect from the document.
+    pub language: Option<String>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { compress_level: 3, sheet_gridlines: None, sheet_fit_width: false, max_pages: 0, max_part_size: 1 << 30 }
+        Options { compress_level: 3, sheet_gridlines: None, sheet_fit_width: false, max_pages: 0, max_part_size: 1 << 30, language: None }
     }
 }
 
@@ -166,6 +170,69 @@ pub fn detect_format(zip: &zip::Zip, name_hint: Option<&str>) -> Result<Format, 
     Err(Error::Unsupported("the archive contains no Word, Excel or PowerPoint document".into()))
 }
 
+/// Language for Han characters: explicit language settings of the document first, then the text itself.
+pub fn detect_cjk_lang(zip: &zip::Zip, format: Format) -> script::CjkLang {
+    use script::CjkLang;
+    // 1. Text sample: kana means Japanese and hangul Korean, whatever the settings say.
+    let sample_parts: Vec<String> = match format {
+        Format::Docx => vec!["word/document.xml".into()],
+        Format::Xlsx => vec!["xl/sharedStrings.xml".into()],
+        Format::Pptx => {
+            let mut v: Vec<String> = zip.names().filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml")).map(|s| s.to_string()).collect();
+            v.sort();
+            v.truncate(5);
+            v
+        }
+    };
+    let mut text = String::new();
+    for part in &sample_parts {
+        if zip.size_of(part).unwrap_or(u64::MAX) > 8 << 20 {
+            continue;
+        }
+        if let Some(t) = zip.read_text(part) {
+            text.push_str(&t);
+        }
+        if text.len() > 2 << 20 {
+            break;
+        }
+    }
+    let sniffed = CjkLang::sniff(&text);
+    if matches!(sniffed, Some(CjkLang::Ja) | Some(CjkLang::Ko)) {
+        return sniffed.unwrap();
+    }
+    // 2. Explicit East Asian language of the document defaults.
+    let explicit = match format {
+        Format::Docx => zip.read_text("word/styles.xml").and_then(|t| attr_value_after(&t, "w:eastAsia=\"")),
+        Format::Pptx => zip.read_text("ppt/presentation.xml").and_then(|t| attr_value_after(&t, "altLang=\"").or_else(|| attr_value_after(&t, " lang=\""))),
+        Format::Xlsx => None,
+    }
+    .and_then(|tag| CjkLang::from_tag(&tag));
+    // Han-only text: Chinese unless the document says otherwise.
+    match (explicit, sniffed) {
+        (Some(e), Some(s)) if e == CjkLang::Ja || e == CjkLang::Ko => {
+            let _ = s;
+            e
+        }
+        (_, Some(s)) => s,
+        (Some(e), None) => e,
+        (None, None) => CjkLang::Ja,
+    }
+}
+
+/// Value of the first attribute starting with `prefix` (e.g. `w:eastAsia="`) whose value is a CJK language tag.
+fn attr_value_after(xml: &str, prefix: &str) -> Option<String> {
+    let mut rest = xml;
+    while let Some(i) = rest.find(prefix) {
+        rest = &rest[i + prefix.len()..];
+        let end = rest.find('"')?;
+        let v = &rest[..end];
+        if script::CjkLang::from_tag(v).is_some() {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
 /// Reusable, thread-safe converter. Create one and share it (`&Converter` is `Sync`).
 pub struct Converter {
     fonts: Arc<FontSystem>,
@@ -216,6 +283,8 @@ impl Converter {
             n.text().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
         });
         let mut ctx = FontCtx::new(self.fonts.clone());
+        let lang = self.options.language.as_deref().and_then(script::CjkLang::from_tag).unwrap_or_else(|| detect_cjk_lang(&zip, format));
+        ctx.set_cjk_lang(lang);
         let counter = CountingWriter { inner: out, n: 0 };
         let mut pdf = pdf::PdfWriter::new(counter, pdf::PdfOptions { compress_level: self.options.compress_level, title });
         let max_pages = self.options.max_pages;

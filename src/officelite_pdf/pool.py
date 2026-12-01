@@ -58,6 +58,8 @@ class ConversionOptions:
     sheet_fit_width  Spreadsheets: shrink wide sheets to one page width.
     max_pages        Stop after N pages (0 = no limit); handy for previews.
     font_dirs        Extra font directories / font files searched before the system fonts.
+    language         Glyph style for Chinese characters shared by Chinese, Japanese and Korean:
+                     "ja", "zh-CN", "zh-TW" or "ko". None = detect from the document.
 
     `backend`, `max_image_px`, `custom_ttf_path` and `gc_threshold_rss_mb` exist for
     compatibility with version 0.1. `custom_ttf_path` is treated as an extra font file;
@@ -71,6 +73,7 @@ class ConversionOptions:
     sheet_fit_width: bool = False
     max_pages: int = 0
     font_dirs: tuple = field(default_factory=tuple)
+    language: Optional[str] = None
     max_image_px: int = 0
     custom_ttf_path: Optional[str] = None
     gc_threshold_rss_mb: float = 0.0
@@ -85,6 +88,7 @@ class ConversionOptions:
             "fit_width": bool(self.sheet_fit_width),
             "max_pages": int(self.max_pages),
             "font_dirs": dirs,
+            "language": self.language,
         }
 
 

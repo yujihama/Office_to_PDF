@@ -60,6 +60,7 @@ def main(argv: list | None = None) -> int:
     parser.add_argument("--fit-width", action="store_true", help="Shrink wide spreadsheets to one page width.")
     parser.add_argument("--max-pages", type=int, default=0, help="Stop after N pages per document.")
     parser.add_argument("--font-dir", action="append", default=[], help="Additional font directory (repeatable).")
+    parser.add_argument("--lang", default=None, help="Glyph style for Chinese characters: ja, zh-CN, zh-TW, ko (default: detect).")
     parser.add_argument("--json", action="store_true", help="Print results as JSON.")
     parser.add_argument("-q", "--quiet", action="store_true", help="Only print errors.")
     parser.add_argument("-V", "--version", action="version", version=f"officelite-pdf {__version__}")
@@ -79,6 +80,7 @@ def main(argv: list | None = None) -> int:
         sheet_fit_width=args.fit_width,
         max_pages=args.max_pages,
         font_dirs=tuple(args.font_dir),
+        language=args.lang,
     )
     workers = max(1, min(args.workers or (os.cpu_count() or 1), len(jobs)))
     t0 = time.perf_counter()

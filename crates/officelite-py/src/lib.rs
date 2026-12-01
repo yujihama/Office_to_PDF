@@ -41,8 +41,8 @@ fn to_py_err(e: Error) -> PyErr {
     }
 }
 
-fn make_options(compress_level: u8, gridlines: Option<bool>, fit_width: bool, max_pages: usize) -> Options {
-    Options { compress_level: compress_level.min(9), sheet_gridlines: gridlines, sheet_fit_width: fit_width, max_pages, ..Options::default() }
+fn make_options(compress_level: u8, gridlines: Option<bool>, fit_width: bool, max_pages: usize, language: Option<String>) -> Options {
+    Options { compress_level: compress_level.min(9), sheet_gridlines: gridlines, sheet_fit_width: fit_width, max_pages, language, ..Options::default() }
 }
 
 #[pymodule]
@@ -57,7 +57,7 @@ mod _native {
     /// Convert document bytes to PDF bytes. Returns `(pdf_bytes, format, pages)`.
     /// The GIL is released for the whole conversion.
     #[pyfunction]
-    #[pyo3(signature = (data, name_hint=None, compress_level=3, gridlines=None, fit_width=false, max_pages=0, font_dirs=Vec::new()))]
+    #[pyo3(signature = (data, name_hint=None, compress_level=3, gridlines=None, fit_width=false, max_pages=0, font_dirs=Vec::new(), language=None))]
     #[allow(clippy::too_many_arguments)]
     fn convert_bytes<'py>(
         py: Python<'py>,
@@ -68,8 +68,9 @@ mod _native {
         fit_width: bool,
         max_pages: usize,
         font_dirs: Vec<String>,
+        language: Option<String>,
     ) -> PyResult<(Bound<'py, PyBytes>, &'static str, usize)> {
-        let opts = make_options(compress_level, gridlines, fit_width, max_pages);
+        let opts = make_options(compress_level, gridlines, fit_width, max_pages, language);
         let result = py.detach(|| {
             let conv = Converter::with_fonts(font_system(&font_dirs), opts);
             conv.convert_to_vec(data, name_hint)
@@ -80,7 +81,7 @@ mod _native {
 
     /// Convert a file on disk. Returns `(format, pages, pdf_size_bytes)`.
     #[pyfunction]
-    #[pyo3(signature = (input, output, compress_level=3, gridlines=None, fit_width=false, max_pages=0, font_dirs=Vec::new()))]
+    #[pyo3(signature = (input, output, compress_level=3, gridlines=None, fit_width=false, max_pages=0, font_dirs=Vec::new(), language=None))]
     #[allow(clippy::too_many_arguments)]
     fn convert_file(
         py: Python<'_>,
@@ -91,8 +92,9 @@ mod _native {
         fit_width: bool,
         max_pages: usize,
         font_dirs: Vec<String>,
+        language: Option<String>,
     ) -> PyResult<(&'static str, usize, u64)> {
-        let opts = make_options(compress_level, gridlines, fit_width, max_pages);
+        let opts = make_options(compress_level, gridlines, fit_width, max_pages, language);
         let result = py.detach(|| {
             let conv = Converter::with_fonts(font_system(&font_dirs), opts);
             conv.convert_file(&input, &output)

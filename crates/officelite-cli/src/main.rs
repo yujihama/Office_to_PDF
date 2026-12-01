@@ -23,6 +23,7 @@ OPTIONS:
         --gridlines <on|off>  Force spreadsheet gridlines on/off (default: as set in the sheet)
         --fit-width       Shrink wide spreadsheets to one page width
         --max-pages <N>   Stop after N pages per document
+        --lang <TAG>      Glyph style for Chinese characters: ja, zh-CN, zh-TW, ko (default: detect)
         --font-dir <DIR>  Additional font directory (repeatable; also OFFICELITE_FONT_DIRS)
         --list-fonts      Print the font families that were found and exit
         --json            Print results as JSON
@@ -168,6 +169,7 @@ fn run() -> i32 {
             "--gridlines" => opts.sheet_gridlines = Some(matches!(val!("--gridlines").as_str(), "on" | "1" | "true" | "yes")),
             "--fit-width" => opts.sheet_fit_width = true,
             "--max-pages" => opts.max_pages = val!("--max-pages").parse().unwrap_or(0),
+            "--lang" => opts.language = Some(val!("--lang")),
             "--font-dir" => font_dirs.push(PathBuf::from(val!("--font-dir"))),
             "--list-fonts" => list_fonts = true,
             "--json" => json = true,

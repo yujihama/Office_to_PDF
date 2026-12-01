@@ -43,6 +43,9 @@ fn run_once(cells: usize, level: u8) -> (f64, f64, usize, usize) {
     pdf.finish().unwrap();
     let finish = tf.elapsed();
     let _ = (t_fonts, build, finish);
+    if let Ok(path) = std::env::var("STRESS_OUT") {
+        std::fs::write(path, &out).unwrap();
+    }
     (render.as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3, pages, out.len())
 }
 

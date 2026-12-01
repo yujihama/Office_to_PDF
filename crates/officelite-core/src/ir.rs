@@ -94,6 +94,8 @@ pub struct FontSpec {
     pub latin: FamilyId,
     /// Family used for East Asian characters (falls back to `latin`, then to system CJK fonts).
     pub ea: FamilyId,
+    /// Family used for complex scripts (Arabic, Hebrew, Thai, Indic, ...): Word `w:cs`, DrawingML `a:cs`.
+    pub cs: FamilyId,
     pub role: FontRole,
     pub size: f32,
     pub bold: bool,
@@ -109,6 +111,7 @@ impl Default for FontSpec {
         FontSpec {
             latin: FamilyId(0),
             ea: FamilyId(0),
+            cs: FamilyId(0),
             role: FontRole::Sans,
             size: 10.5,
             bold: false,
@@ -183,6 +186,17 @@ impl Default for LineSpacing {
     }
 }
 
+/// Base direction of a paragraph.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TextDir {
+    /// Taken from the first strong character; alignment and indents are physical.
+    #[default]
+    Auto,
+    Ltr,
+    /// Right-to-left paragraph: `HAlign::Left`/`Right` and `indent_left`/`indent_right` are interpreted as start/end (start = right side).
+    Rtl,
+}
+
 /// List marker drawn in front of the first line of a paragraph.
 #[derive(Clone, Debug)]
 pub struct Bullet {
@@ -212,6 +226,8 @@ pub struct Paragraph {
     pub bullet: Option<Bullet>,
     /// Default tab stop interval in points.
     pub tab_width: f32,
+    /// Base direction (right-to-left languages).
+    pub dir: TextDir,
 }
 
 impl Default for Paragraph {
@@ -228,6 +244,7 @@ impl Default for Paragraph {
             first_line_indent: 0.0,
             bullet: None,
             tab_width: 36.0,
+            dir: TextDir::Auto,
         }
     }
 }
