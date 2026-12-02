@@ -43,13 +43,15 @@ fn to_py_err(e: Error) -> PyErr {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_options(compress_level: u8, gridlines: Option<bool>, fit_width: bool, max_pages: usize, language: Option<String>, sheet_layout: &str, min_font: f32) -> PyResult<Options> {
+#[allow(clippy::too_many_arguments)]
+fn make_options(compress_level: u8, gridlines: Option<bool>, fit_width: bool, max_pages: usize, language: Option<String>, sheet_layout: &str, min_font: f32, sheet_rules: &[String]) -> PyResult<Options> {
     let layout = officelite_core::SheetLayout::parse(sheet_layout)
-        .ok_or_else(|| PyValueError::new_err(format!("unknown sheet_layout {:?} (use \"print\", \"auto\", \"one-page\" or \"content\")", sheet_layout)))?;
+        .ok_or_else(|| PyValueError::new_err(format!("unknown sheet_layout {:?} (use \"print\", \"auto\", \"one-page\", \"content\", \"rows\", \"columns\" or \"flow\")", sheet_layout)))?;
+    let rules = sheet_rules.iter().map(|r| officelite_core::sheet_rules::SheetRule::parse(r)).collect::<Result<Vec<_>, _>>().map_err(PyValueError::new_err)?;
     if !(1.0..=72.0).contains(&min_font) {
         return Err(PyValueError::new_err("sheet_min_font must be between 1 and 72 points"));
     }
-    Ok(Options { compress_level: compress_level.min(9), sheet_gridlines: gridlines, sheet_fit_width: fit_width, max_pages, language, sheet_layout: layout, sheet_min_font: min_font, ..Options::default() })
+    Ok(Options { compress_level: compress_level.min(9), sheet_gridlines: gridlines, sheet_fit_width: fit_width, max_pages, language, sheet_layout: layout, sheet_min_font: min_font, sheet_rules: rules, ..Options::default() })
 }
 
 fn image_options(format: &str, dpi: f32, jpeg_quality: u8, threads: usize, compress_level: u8) -> PyResult<ImageOptions> {
@@ -72,7 +74,7 @@ mod _native {
     /// Convert document bytes to PDF bytes. Returns `(pdf_bytes, format, pages)`.
     /// The GIL is released for the whole conversion.
     #[pyfunction]
-    #[pyo3(signature = (data, name_hint=None, compress_level=3, gridlines=None, fit_width=false, max_pages=0, font_dirs=Vec::new(), language=None, sheet_layout="print", min_font=7.0))]
+    #[pyo3(signature = (data, name_hint=None, compress_level=3, gridlines=None, fit_width=false, max_pages=0, font_dirs=Vec::new(), language=None, sheet_layout="print", min_font=7.0, sheet_rules=Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn convert_bytes<'py>(
         py: Python<'py>,
@@ -86,8 +88,9 @@ mod _native {
         language: Option<String>,
         sheet_layout: &str,
         min_font: f32,
+        sheet_rules: Vec<String>,
     ) -> PyResult<(Bound<'py, PyBytes>, &'static str, usize)> {
-        let opts = make_options(compress_level, gridlines, fit_width, max_pages, language, sheet_layout, min_font)?;
+        let opts = make_options(compress_level, gridlines, fit_width, max_pages, language, sheet_layout, min_font, &sheet_rules)?;
         let result = py.detach(|| {
             let conv = Converter::with_fonts(font_system(&font_dirs), opts);
             conv.convert_to_vec(data, name_hint)
@@ -98,7 +101,7 @@ mod _native {
 
     /// Convert a file on disk. Returns `(format, pages, pdf_size_bytes)`.
     #[pyfunction]
-    #[pyo3(signature = (input, output, compress_level=3, gridlines=None, fit_width=false, max_pages=0, font_dirs=Vec::new(), language=None, sheet_layout="print", min_font=7.0))]
+    #[pyo3(signature = (input, output, compress_level=3, gridlines=None, fit_width=false, max_pages=0, font_dirs=Vec::new(), language=None, sheet_layout="print", min_font=7.0, sheet_rules=Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn convert_file(
         py: Python<'_>,
@@ -112,8 +115,9 @@ mod _native {
         language: Option<String>,
         sheet_layout: &str,
         min_font: f32,
+        sheet_rules: Vec<String>,
     ) -> PyResult<(&'static str, usize, u64)> {
-        let opts = make_options(compress_level, gridlines, fit_width, max_pages, language, sheet_layout, min_font)?;
+        let opts = make_options(compress_level, gridlines, fit_width, max_pages, language, sheet_layout, min_font, &sheet_rules)?;
         let result = py.detach(|| {
             let conv = Converter::with_fonts(font_system(&font_dirs), opts);
             conv.convert_file(&input, &output)
@@ -124,7 +128,7 @@ mod _native {
 
     /// Convert document bytes to page images. Returns `(list_of_image_bytes, format, pages)`.
     #[pyfunction]
-    #[pyo3(signature = (data, name_hint=None, image_format="png", dpi=150.0, jpeg_quality=90, threads=0, compress_level=3, gridlines=None, fit_width=false, max_pages=0, font_dirs=Vec::new(), language=None, sheet_layout="print", min_font=7.0))]
+    #[pyo3(signature = (data, name_hint=None, image_format="png", dpi=150.0, jpeg_quality=90, threads=0, compress_level=3, gridlines=None, fit_width=false, max_pages=0, font_dirs=Vec::new(), language=None, sheet_layout="print", min_font=7.0, sheet_rules=Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn convert_bytes_to_images<'py>(
         py: Python<'py>,
@@ -142,9 +146,10 @@ mod _native {
         language: Option<String>,
         sheet_layout: &str,
         min_font: f32,
+        sheet_rules: Vec<String>,
     ) -> PyResult<(Vec<Bound<'py, PyBytes>>, &'static str, usize)> {
         let img = image_options(image_format, dpi, jpeg_quality, threads, compress_level)?;
-        let opts = make_options(compress_level, gridlines, fit_width, max_pages, language, sheet_layout, min_font)?;
+        let opts = make_options(compress_level, gridlines, fit_width, max_pages, language, sheet_layout, min_font, &sheet_rules)?;
         let result = py.detach(|| {
             let conv = Converter::with_fonts(font_system(&font_dirs), opts);
             let mut pages: Vec<Vec<u8>> = Vec::new();
@@ -161,7 +166,7 @@ mod _native {
     /// Convert a file to page images `<base>-1.<ext>`, `<base>-2.<ext>`, ...
     /// Returns `(format, pages, total_bytes, paths)`.
     #[pyfunction]
-    #[pyo3(signature = (input, base, image_format="png", dpi=150.0, jpeg_quality=90, threads=0, compress_level=3, gridlines=None, fit_width=false, max_pages=0, font_dirs=Vec::new(), language=None, sheet_layout="print", min_font=7.0))]
+    #[pyo3(signature = (input, base, image_format="png", dpi=150.0, jpeg_quality=90, threads=0, compress_level=3, gridlines=None, fit_width=false, max_pages=0, font_dirs=Vec::new(), language=None, sheet_layout="print", min_font=7.0, sheet_rules=Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn convert_file_to_images(
         py: Python<'_>,
@@ -179,9 +184,10 @@ mod _native {
         language: Option<String>,
         sheet_layout: &str,
         min_font: f32,
+        sheet_rules: Vec<String>,
     ) -> PyResult<(&'static str, usize, u64, Vec<PathBuf>)> {
         let img = image_options(image_format, dpi, jpeg_quality, threads, compress_level)?;
-        let opts = make_options(compress_level, gridlines, fit_width, max_pages, language, sheet_layout, min_font)?;
+        let opts = make_options(compress_level, gridlines, fit_width, max_pages, language, sheet_layout, min_font, &sheet_rules)?;
         let result = py.detach(|| {
             let conv = Converter::with_fonts(font_system(&font_dirs), opts);
             conv.convert_file_to_images(&input, &base, &img)
@@ -191,6 +197,30 @@ mod _native {
     }
 
     /// Detect the document type ("docx" / "xlsx" / "pptx") from the package contents.
+    /// How each sheet of a workbook is laid out, as JSON text (see `Converter::describe_sheets`).
+    /// `image_format` set: page ranges as for image output at `dpi`.
+    #[pyfunction]
+    #[pyo3(signature = (data, name_hint=None, image_format=None, dpi=150.0, sheet_layout="print", min_font=7.0, sheet_rules=Vec::new(), font_dirs=Vec::new()))]
+    #[allow(clippy::too_many_arguments)]
+    fn describe_sheets(py: Python<'_>, data: &[u8], name_hint: Option<&str>, image_format: Option<&str>, dpi: f32, sheet_layout: &str, min_font: f32, sheet_rules: Vec<String>, font_dirs: Vec<String>) -> PyResult<String> {
+        let opts = make_options(3, None, false, 0, None, sheet_layout, min_font, &sheet_rules)?;
+        let img = match image_format {
+            Some(f) => Some(image_options(f, dpi, 90, 1, 3)?),
+            None => None,
+        };
+        let result = py.detach(|| Converter::with_fonts(font_system(&font_dirs), opts).describe_sheets(data, name_hint, img.as_ref()));
+        Ok(officelite_core::sheet_rules::reports_to_json(&result.map_err(to_py_err)?))
+    }
+
+    /// Check per-sheet rules (`"Sheet1:layout=rows"`); raises ValueError with the reason.
+    #[pyfunction]
+    fn check_sheet_rules(rules: Vec<String>) -> PyResult<()> {
+        for r in &rules {
+            officelite_core::sheet_rules::SheetRule::parse(r).map_err(PyValueError::new_err)?;
+        }
+        Ok(())
+    }
+
     #[pyfunction]
     #[pyo3(signature = (data, name_hint=None))]
     fn detect_format(data: &[u8], name_hint: Option<&str>) -> PyResult<&'static str> {

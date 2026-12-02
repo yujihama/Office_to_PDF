@@ -49,6 +49,24 @@ def _collect_jobs(inputs: list, output: str | None) -> list:
     return jobs
 
 
+
+def _options(args) -> ConversionOptions:
+    return ConversionOptions(
+        compress_level=args.compress,
+        sheet_gridlines=None if args.gridlines is None else args.gridlines == "on",
+        sheet_fit_width=args.fit_width,
+        sheet_layout=args.sheet_layout,
+        sheet_min_font=args.min_font,
+        sheet_options=list(args.sheet),
+        max_pages=args.max_pages,
+        font_dirs=tuple(args.font_dir),
+        language=args.lang,
+        output_format=args.format,
+        dpi=args.dpi,
+        jpeg_quality=args.quality,
+    )
+
+
 def main(argv: list | None = None) -> int:
     parser = argparse.ArgumentParser(prog="officelite-pdf", description="Fast Office (.docx/.xlsx/.pptx) to PDF converter.")
     parser.add_argument("inputs", nargs="+", help="Office file(s) and/or directories (searched recursively).")
@@ -61,9 +79,17 @@ def main(argv: list | None = None) -> int:
     parser.add_argument(
         "--sheet-layout",
         default="print",
-        choices=["print", "auto", "one-page", "content"],
+        choices=["print", "auto", "one-page", "content", "rows", "columns", "flow"],
         help="Spreadsheet page layout: print (default, the workbook's settings), auto (one page while readable, "
-        "else readable pages split at natural boundaries), one-page, or content (one page as large as the sheet).",
+        "else readable pages split at natural boundaries), one-page, content (one page as large as the sheet), "
+        "rows (long table), columns (wide table) or flow (diagram).",
+    )
+    parser.add_argument(
+        "--sheet",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help='Settings for one sheet (repeatable), e.g. "List:layout=rows,repeat-rows=1:2", "#3:layout=flow", "Memo:skip".',
     )
     parser.add_argument("--min-font", type=float, default=7.0, help="auto layout: smallest typical text size in points (default 7).")
     parser.add_argument("--max-pages", type=int, default=0, help="Stop after N pages per document.")
@@ -85,19 +111,11 @@ def main(argv: list | None = None) -> int:
         print("error: no .docx / .xlsx / .pptx files found", file=sys.stderr)
         return 1
 
-    opts = ConversionOptions(
-        compress_level=args.compress,
-        sheet_gridlines=None if args.gridlines is None else args.gridlines == "on",
-        sheet_fit_width=args.fit_width,
-        sheet_layout=args.sheet_layout,
-        sheet_min_font=args.min_font,
-        max_pages=args.max_pages,
-        font_dirs=tuple(args.font_dir),
-        language=args.lang,
-        output_format=args.format,
-        dpi=args.dpi,
-        jpeg_quality=args.quality,
-    )
+    try:
+        opts = _options(args)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     workers = max(1, min(args.workers or (os.cpu_count() or 1), len(jobs)))
     t0 = time.perf_counter()
     with ConverterPool(max_workers=workers, mode=args.mode, options=opts) as pool:

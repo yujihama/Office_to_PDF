@@ -8,12 +8,16 @@
 //! 3. Read the results with `ol_out_count`, `ol_out_ptr(i)`, `ol_out_len(i)` (one PDF, or one
 //!    image per page) and the JSON summary or error message with `ol_info_ptr` / `ol_info_len`.
 //! 4. `ol_free(ptr, len)` releases a buffer obtained from `ol_alloc` that was not handed over.
+//!
+//! Spreadsheets: `ol_set_sheet_layout` picks the layout, `ol_set_sheet_rules` sets per-sheet
+//! rules and `ol_describe` reports sheet names, patterns and the cell range of every page.
 
 use std::sync::{Arc, Mutex};
 
 use officelite_core::fonts::FontSystem;
 use officelite_core::raster::{ImageFormat, ImageOptions};
-use officelite_core::{SheetLayout, Converter, Options};
+use officelite_core::sheet_rules::{reports_to_json, SheetRule};
+use officelite_core::{Converter, Options, SheetLayout};
 
 static FONTS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static SYSTEM: Mutex<Option<Arc<FontSystem>>> = Mutex::new(None);
@@ -22,12 +26,70 @@ static INFO: Mutex<String> = Mutex::new(String::new());
 /// Spreadsheet layout for the following conversions: (mode, smallest typical text size in points).
 static SHEET: Mutex<(u32, f32)> = Mutex::new((0, 7.0));
 
+/// Per-sheet rules for the following conversions.
+static RULES: Mutex<Vec<SheetRule>> = Mutex::new(Vec::new());
+
 /// Spreadsheet page layout for later `ol_convert` calls: 0 = print settings (default), 1 = auto
 /// (one readable page, else readable pages split at natural boundaries), 2 = always one page,
-/// 3 = one page as large as the content. `min_font` = smallest typical text size (points) for auto.
+/// 3 = one page as large as the content, 4 = long table (split by rows), 5 = wide table (split by
+/// columns), 6 = diagram (overlapping tiles). `min_font` = smallest typical text size (points).
 #[no_mangle]
 pub extern "C" fn ol_set_sheet_layout(mode: u32, min_font: f32) {
-    *SHEET.lock().unwrap() = (mode.min(3), if min_font.is_finite() { min_font.clamp(1.0, 72.0) } else { 7.0 });
+    *SHEET.lock().unwrap() = (mode.min(6), if min_font.is_finite() { min_font.clamp(1.0, 72.0) } else { 7.0 });
+}
+
+/// Per-sheet rules as UTF-8 text, one rule per line (`Sheet1:layout=rows,repeat-rows=1:2`).
+/// Returns 0 when all rules are valid (they replace the previous ones), 1 otherwise with the
+/// reason in `ol_info_*` (the previous rules stay). The caller keeps ownership of the text.
+///
+/// # Safety
+/// `text` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ol_set_sheet_rules(text: *const u8, len: usize) -> u32 {
+    let text = String::from_utf8_lossy(std::slice::from_raw_parts(text, len));
+    match SheetRule::parse_lines(&text) {
+        Ok(r) => {
+            *RULES.lock().unwrap() = r;
+            0
+        }
+        Err(e) => {
+            *INFO.lock().unwrap() = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+            1
+        }
+    }
+}
+
+fn options(max_pages: u32, lang: u32) -> Options {
+    let language = match lang {
+        1 => Some("ja".to_string()),
+        2 => Some("zh-CN".to_string()),
+        3 => Some("zh-TW".to_string()),
+        4 => Some("ko".to_string()),
+        _ => None,
+    };
+    let (sheet_mode, min_font) = *SHEET.lock().unwrap();
+    let sheet_layout = match sheet_mode {
+        1 => SheetLayout::Auto,
+        2 => SheetLayout::OnePage,
+        3 => SheetLayout::Content,
+        4 => SheetLayout::Rows,
+        5 => SheetLayout::Columns,
+        6 => SheetLayout::Flow,
+        _ => SheetLayout::Print,
+    };
+    let sheet_rules = RULES.lock().unwrap().clone();
+    Options { max_pages: max_pages as usize, language, sheet_layout, sheet_min_font: min_font, sheet_rules, ..Options::default() }
+}
+
+fn image_options(format: u32, dpi: f32, quality: u32) -> ImageOptions {
+    ImageOptions {
+        format: if format == 2 { ImageFormat::Jpeg } else { ImageFormat::Png },
+        dpi: dpi.clamp(10.0, 600.0),
+        jpeg_quality: quality.clamp(1, 100) as u8,
+        // No threads in a plain WebAssembly module.
+        threads: 1,
+        ..ImageOptions::default()
+    }
 }
 
 #[no_mangle]
@@ -78,6 +140,33 @@ fn json_escape(s: &str) -> String {
     o
 }
 
+/// Describe how each sheet of a workbook is laid out with the current settings, without
+/// converting: `ol_info_*` receives `{"sheets":[{"index","name","hidden","layout","pattern",
+/// "repeat_rows","repeat_cols","pages":[{"page","range"}]}]}` (empty for Word / PowerPoint).
+/// `format` / `dpi` as for `ol_convert` (image pages may be cut smaller). Returns 0 or 1 (error).
+///
+/// # Safety
+/// `data`/`name` must point to `data_len`/`name_len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ol_describe(data: *const u8, data_len: usize, name: *const u8, name_len: usize, format: u32, dpi: f32) -> u32 {
+    let data = std::slice::from_raw_parts(data, data_len);
+    let name = std::str::from_utf8(std::slice::from_raw_parts(name, name_len)).ok().filter(|s| !s.is_empty());
+    let sys = SYSTEM.lock().unwrap().clone().unwrap_or_else(|| Arc::new(FontSystem::from_memory(Vec::new())));
+    let conv = Converter::with_fonts(sys, options(0, 0));
+    let img = (format != 0).then(|| image_options(format, dpi, 90));
+    let mut info = INFO.lock().unwrap();
+    match conv.describe_sheets(data, name, img.as_ref()) {
+        Ok(r) => {
+            *info = format!("{{\"sheets\":{}}}", reports_to_json(&r));
+            0
+        }
+        Err(e) => {
+            *info = format!("{{\"error\":\"{}\"}}", json_escape(&e.to_string()));
+            1
+        }
+    }
+}
+
 /// Convert a document.
 /// `format`: 0 = PDF, 1 = PNG, 2 = JPEG. `lang`: 0 = detect, 1 = ja, 2 = zh-CN, 3 = zh-TW, 4 = ko.
 /// `now_secs`: current time for date fields. Returns 0 on success, 1 on error (see `ol_info_*`).
@@ -91,21 +180,7 @@ pub unsafe extern "C" fn ol_convert(data: *const u8, data_len: usize, name: *con
     let name = std::str::from_utf8(std::slice::from_raw_parts(name, name_len)).ok().filter(|s| !s.is_empty());
     officelite_core::set_clock(now_secs.max(0.0) as u64);
     let sys = SYSTEM.lock().unwrap().clone().unwrap_or_else(|| Arc::new(FontSystem::from_memory(Vec::new())));
-    let language = match lang {
-        1 => Some("ja".to_string()),
-        2 => Some("zh-CN".to_string()),
-        3 => Some("zh-TW".to_string()),
-        4 => Some("ko".to_string()),
-        _ => None,
-    };
-    let (sheet_mode, min_font) = *SHEET.lock().unwrap();
-    let sheet_layout = match sheet_mode {
-        1 => SheetLayout::Auto,
-        2 => SheetLayout::OnePage,
-        3 => SheetLayout::Content,
-        _ => SheetLayout::Print,
-    };
-    let opts = Options { max_pages: max_pages as usize, language, sheet_layout, sheet_min_font: min_font, ..Options::default() };
+    let opts = options(max_pages, lang);
     let conv = Converter::with_fonts(sys, opts);
     let mut out = OUT.lock().unwrap();
     out.clear();
@@ -115,14 +190,7 @@ pub unsafe extern "C" fn ol_convert(data: *const u8, data_len: usize, name: *con
             stats
         }),
         _ => {
-            let img = ImageOptions {
-                format: if format == 2 { ImageFormat::Jpeg } else { ImageFormat::Png },
-                dpi: dpi.clamp(10.0, 600.0),
-                jpeg_quality: quality.clamp(1, 100) as u8,
-                // No threads in a plain WebAssembly module.
-                threads: 1,
-                ..ImageOptions::default()
-            };
+            let img = image_options(format, dpi, quality);
             conv.convert_to_images(data, name, &img, &mut |_, bytes| {
                 out.push(bytes);
                 Ok(())

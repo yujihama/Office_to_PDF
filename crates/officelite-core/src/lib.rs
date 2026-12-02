@@ -23,6 +23,7 @@ pub mod pdf;
 pub mod pptx;
 pub mod raster;
 pub mod script;
+pub mod sheet_rules;
 pub mod text;
 pub mod xlsx;
 pub mod zip;
@@ -143,6 +144,9 @@ pub struct Options {
     /// Default 14400 (200 inches, the PDF viewer limit); image output lowers it so no image side
     /// exceeds about 16000 pixels.
     pub max_page_side: f32,
+    /// Spreadsheets: settings for particular sheets (layout, range, repeated headings, ...), see
+    /// [`sheet_rules`]. Matching rules override the options above for that sheet.
+    pub sheet_rules: Vec<sheet_rules::SheetRule>,
 }
 
 impl Default for Options {
@@ -157,6 +161,7 @@ impl Default for Options {
             sheet_layout: SheetLayout::Print,
             sheet_min_font: 7.0,
             max_page_side: 14400.0,
+            sheet_rules: Vec::new(),
         }
     }
 }
@@ -175,6 +180,14 @@ pub enum SheetLayout {
     OnePage,
     /// One page exactly as large as the sheet's content, not shrunk (large PDF page / image).
     Content,
+    /// Long table: every column on the page width, split by rows only, heading rows repeated.
+    Rows,
+    /// Wide table (schedules, calendars): every row on the page height, split by columns only,
+    /// leading key columns repeated.
+    Columns,
+    /// Diagram: one page when readable, otherwise readable tiles that overlap a little, cut in the
+    /// gaps between shapes, with no repeated headings.
+    Flow,
 }
 
 impl SheetLayout {
@@ -184,7 +197,22 @@ impl SheetLayout {
             "auto" => Some(SheetLayout::Auto),
             "one-page" | "onepage" | "fit" => Some(SheetLayout::OnePage),
             "content" | "full" => Some(SheetLayout::Content),
+            "rows" | "tall" | "long" | "vertical" => Some(SheetLayout::Rows),
+            "columns" | "cols" | "wide" | "horizontal" => Some(SheetLayout::Columns),
+            "flow" | "diagram" | "flowchart" => Some(SheetLayout::Flow),
             _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SheetLayout::Print => "print",
+            SheetLayout::Auto => "auto",
+            SheetLayout::OnePage => "one-page",
+            SheetLayout::Content => "content",
+            SheetLayout::Rows => "rows",
+            SheetLayout::Columns => "columns",
+            SheetLayout::Flow => "flow",
         }
     }
 }
@@ -404,6 +432,33 @@ impl Converter {
         let pages = pdf.page_count().max(1);
         let counter = pdf.finish()?;
         Ok(Stats { format, pages, pdf_bytes: counter.n })
+    }
+
+    /// How each sheet of a spreadsheet would be laid out with the current options, without
+    /// rendering: sheet names, the pattern used (`rows`, `columns`, `grid`, `flow`, ...), repeated
+    /// headings and the cell range of every output page. Useful to show a sheet list in a UI, to
+    /// write per-sheet rules, or to tell an AI which cells each page image shows.
+    /// Word and PowerPoint documents return an empty list. Pass the image options when the pages
+    /// will be images (very large pages are cut smaller for images).
+    pub fn describe_sheets(&self, data: &[u8], name_hint: Option<&str>, image: Option<&raster::ImageOptions>) -> Result<Vec<sheet_rules::SheetReport>, Error> {
+        if let Some(img) = image {
+            let side = 16000.0 * 72.0 / img.dpi.max(1.0);
+            if side < self.options.max_page_side {
+                let mut options = self.options.clone();
+                options.max_page_side = side;
+                return Converter { fonts: self.fonts.clone(), options }.describe_sheets(data, name_hint, None);
+            }
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (zip, format, mut ctx, _) = self.prepare(data, name_hint)?;
+            match format {
+                Format::Xlsx => xlsx::describe(&zip, &mut ctx, &self.options),
+                _ => Ok(Vec::new()),
+            }
+        })) {
+            Ok(r) => r,
+            Err(_) => Err(Error::Malformed("internal error while reading the workbook".into())),
+        }
     }
 
     /// Convert a document to one image per page. `on_page(index, encoded_image)` receives the pages

@@ -674,3 +674,57 @@ fn automatic_sheet_layouts() {
     assert!(pages.iter().all(|p| (p.0 - 595.28).abs() < 0.5 && (p.1 - 841.89).abs() < 0.5), "A4 portrait throughout");
     assert_eq!(page_sizes(&long, SheetLayout::OnePage).len(), 1);
 }
+
+#[test]
+fn per_sheet_rules_and_descriptions() {
+    if ctx().is_none() {
+        return;
+    }
+    use officelite_core::sheet_rules::{SheetReport, SheetRule};
+    let describe = |data: &[u8], rules: &[&str]| -> (SheetReport, usize) {
+        let opts = officelite_core::Options { sheet_rules: rules.iter().map(|r| SheetRule::parse(r).unwrap()).collect(), compress_level: 0, ..Default::default() };
+        let conv = officelite_core::Converter::new(opts);
+        let rep = conv.describe_sheets(data, Some("t.xlsx"), None).expect("describes").remove(0);
+        let (_, stats) = conv.convert_to_vec(data, Some("t.xlsx")).expect("converts");
+        (rep, stats.pages)
+    };
+    let long = table_xlsx(400, 6, 25);
+
+    // Long table: split by rows only, header repeated, the description matches the output.
+    let (r, pages) = describe(&long, &["T:layout=rows"]);
+    assert_eq!((r.name.as_str(), r.pattern), ("T", "rows"));
+    assert_eq!(r.repeat_rows, Some((1, 1)));
+    assert_eq!(r.pages.len(), pages);
+    assert!(pages > 3);
+    for (i, (n, rg)) in r.pages.iter().enumerate() {
+        assert_eq!(*n, i + 1);
+        assert_eq!((rg.c1, rg.c2), (1, 6), "every page shows all columns");
+    }
+    for w in r.pages.windows(2) {
+        assert_eq!(w[0].1.r2 + 1, w[1].1.r1, "rows follow on without gaps or repeats");
+    }
+
+    // A chosen range on one page.
+    let (r, pages) = describe(&long, &["T:range=A1:C50,layout=one-page"]);
+    assert_eq!((pages, r.pages[0].1.to_a1()), (1, "A1:C50".to_string()));
+
+    // Overlapping tiles: each page starts before the previous one ends.
+    let (r, _) = describe(&long, &["*:layout=flow", "T:overlap=20%"]);
+    assert_eq!(r.pattern, "flow");
+    assert!(r.pages.len() > 2);
+    for w in r.pages.windows(2) {
+        assert!(w[1].1.r1 <= w[0].1.r2 && w[1].1.r2 > w[0].1.r2, "{:?}", r.pages);
+    }
+
+    // Wide table: split by columns only, the key column repeated.
+    let wide = table_xlsx(30, 26, 0);
+    let (r, pages) = describe(&wide, &["#1:layout=columns,repeat-cols=A:A"]);
+    assert_eq!(r.pattern, "columns");
+    assert_eq!(r.repeat_cols, Some((1, 1)));
+    assert!(pages >= 2 && r.pages.len() == pages);
+    assert!(r.pages.iter().all(|(_, rg)| rg.r1 == 1 && rg.r2 == 31), "every page shows all rows");
+
+    // Skipped sheets produce no pages (the document becomes one blank page, as when empty).
+    let (r, _) = describe(&long, &["T:skip"]);
+    assert_eq!((r.pattern, r.pages.len()), ("skipped", 0));
+}

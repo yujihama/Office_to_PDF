@@ -27,11 +27,21 @@ OPTIONS:
         --compress <0-9>  PDF compression level; lower = less CPU, bigger files (default 3)
         --gridlines <on|off>  Force spreadsheet gridlines on/off (default: as set in the sheet)
         --fit-width       Shrink wide spreadsheets to one page width
-        --sheet-layout <print|auto|one-page|content>
+        --sheet-layout <LAYOUT>
                           Spreadsheet page layout (default: print = the workbook's print settings).
                           auto: one page while readable, else readable pages split at natural
-                          boundaries; one-page: always one page; content: one page as large as the sheet
+                          boundaries; one-page: always one page; content: one page as large as the sheet;
+                          rows / columns / flow: see --sheet
         --min-font <pt>   auto layout: smallest typical text size after shrinking (default 7)
+        --sheet <RULE>    Settings for one sheet (repeatable), e.g.
+                            --sheet \"List:layout=rows,repeat-rows=1:2\"
+                            --sheet \"#3:layout=flow\"   --sheet \"*:min-font=8\"   --sheet \"Memo:skip\"
+                          layouts: print, auto, one-page, content, rows (long table),
+                          columns (wide table), flow (diagram); other keys: range=A1:K300,
+                          repeat-rows=1:2, repeat-cols=A:B, overlap=10%, min-font=8, skip
+        --sheet-rules <FILE>  Read --sheet rules from a file, one per line
+        --describe        Print how each sheet is laid out (sheet names, pattern, cell range of
+                          every page) as JSON and exit without converting
         --max-pages <N>   Stop after N pages per document
         --lang <TAG>      Glyph style for Chinese characters: ja, zh-CN, zh-TW, ko (default: detect)
         --font-dir <DIR>  Additional font directory (repeatable; also OFFICELITE_FONT_DIRS)
@@ -146,7 +156,7 @@ fn run() -> i32 {
     let mut workers: Option<usize> = None;
     let mut opts = Options::default();
     let mut font_dirs: Vec<PathBuf> = Vec::new();
-    let (mut json, mut quiet, mut list_fonts) = (false, false, false);
+    let (mut json, mut quiet, mut list_fonts, mut describe) = (false, false, false, false);
     let mut image: Option<ImageOptions> = None;
     let (mut dpi, mut quality): (Option<f32>, Option<u8>) = (None, None);
 
@@ -210,7 +220,7 @@ fn run() -> i32 {
                 opts.sheet_layout = match officelite_core::SheetLayout::parse(&v) {
                     Some(l) => l,
                     None => {
-                        eprintln!("error: unknown --sheet-layout '{}': use print, auto, one-page or content", v);
+                        eprintln!("error: unknown --sheet-layout '{}': use print, auto, one-page, content, rows, columns or flow", v);
                         return 2;
                     }
                 }
@@ -225,6 +235,25 @@ fn run() -> i32 {
                     }
                 }
             }
+            "--sheet" => match officelite_core::sheet_rules::SheetRule::parse(&val!("--sheet")) {
+                Ok(r) => opts.sheet_rules.push(r),
+                Err(e) => {
+                    eprintln!("error: --sheet {}", e);
+                    return 2;
+                }
+            },
+            "--sheet-rules" => {
+                let path = val!("--sheet-rules");
+                let rules = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| officelite_core::sheet_rules::SheetRule::parse_lines(&t));
+                match rules {
+                    Ok(r) => opts.sheet_rules.extend(r),
+                    Err(e) => {
+                        eprintln!("error: --sheet-rules {}: {}", path, e);
+                        return 2;
+                    }
+                }
+            }
+            "--describe" => describe = true,
             "--max-pages" => opts.max_pages = val!("--max-pages").parse().unwrap_or(0),
             "--lang" => opts.language = Some(val!("--lang")),
             "--font-dir" => font_dirs.push(PathBuf::from(val!("--font-dir"))),
@@ -274,6 +303,29 @@ fn run() -> i32 {
         }
     };
 
+    if describe {
+        let conv = Converter::new(opts);
+        let img = image.clone().map(|mut i| {
+            if let Some(d) = dpi {
+                i.dpi = d;
+            }
+            i
+        });
+        let mut items = Vec::new();
+        let mut status = 0;
+        for j in &jobs {
+            let result = std::fs::read(&j.input).map_err(|e| e.to_string()).and_then(|d| conv.describe_sheets(&d, j.input.to_str(), img.as_ref()).map_err(|e| e.to_string()));
+            match result {
+                Ok(r) => items.push(format!("  {{\"input\": {}, \"sheets\": {}}}", json_str(&j.input.to_string_lossy()), officelite_core::sheet_rules::reports_to_json(&r))),
+                Err(e) => {
+                    status = 1;
+                    items.push(format!("  {{\"input\": {}, \"error\": {}}}", json_str(&j.input.to_string_lossy()), json_str(&e)));
+                }
+            }
+        }
+        println!("[\n{}\n]", items.join(",\n"));
+        return status;
+    }
     if let Some(img) = image.as_mut() {
         if let Some(d) = dpi {
             img.dpi = d;

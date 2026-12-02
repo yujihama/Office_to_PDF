@@ -68,7 +68,16 @@ class ConversionOptions:
                      page while readable, otherwise readable pages split at natural boundaries
                      such as blank rows, table ends, headings and gaps between shapes),
                      "one-page" (always one page) or "content" (one page as large as the sheet).
-    sheet_min_font   "auto": smallest typical text size in points after shrinking (default 7).
+                     Also "rows" (long table: all columns on the page width, split by rows),
+                     "columns" (wide table: all rows on the page height, split by columns) and
+                     "flow" (diagram: readable tiles that overlap a little).
+    sheet_min_font   Automatic layouts: smallest typical text size in points after shrinking (default 7).
+    sheet_options    Settings for particular sheets, overriding the two above. Keys are sheet
+                     names, "#2" (tab position) or "*" (every sheet); values are a dict such as
+                     {"layout": "rows", "range": "A1:K300", "repeat_rows": "1:2",
+                     "repeat_cols": "A:B", "overlap": "10%", "min_font": 8, "skip": True}
+                     or the same as text: "layout=rows,repeat-rows=1:2". A list of rule strings
+                     ("Sheet1:layout=rows") is accepted too.
 
     `backend`, `max_image_px`, `custom_ttf_path` and `gc_threshold_rss_mb` exist for
     compatibility with version 0.1. `custom_ttf_path` is treated as an extra font file;
@@ -89,6 +98,7 @@ class ConversionOptions:
     image_threads: int = 0
     sheet_layout: str = "print"
     sheet_min_font: float = 7.0
+    sheet_options: object = None
     max_image_px: int = 0
     custom_ttf_path: Optional[str] = None
     gc_threshold_rss_mb: float = 0.0
@@ -96,10 +106,38 @@ class ConversionOptions:
     def __post_init__(self) -> None:
         if self.output_format.lower() not in ("pdf", "png", "jpg", "jpeg"):
             raise ValueError(f"unknown output_format {self.output_format!r} (use 'pdf', 'png' or 'jpeg')")
-        if self.sheet_layout.lower().replace("_", "-") not in ("print", "auto", "one-page", "content"):
-            raise ValueError(f"unknown sheet_layout {self.sheet_layout!r} (use 'print', 'auto', 'one-page' or 'content')")
+        layouts = ("print", "auto", "one-page", "content", "rows", "columns", "flow")
+        if self.sheet_layout.lower().replace("_", "-") not in layouts:
+            raise ValueError(f"unknown sheet_layout {self.sheet_layout!r} (use one of {', '.join(layouts)})")
         if not 1.0 <= float(self.sheet_min_font) <= 72.0:
             raise ValueError("sheet_min_font must be between 1 and 72 points")
+        _native.check_sheet_rules(self.sheet_rules())
+
+    def sheet_rules(self) -> list:
+        """`sheet_options` as rule strings ("Sheet1:layout=rows,repeat-rows=1:2")."""
+        opts = self.sheet_options
+        if not opts:
+            return []
+        if isinstance(opts, str):
+            return [line for line in (l.strip() for l in opts.splitlines()) if line and not line.startswith("//")]
+        if isinstance(opts, (list, tuple)):
+            return [str(r) for r in opts]
+        rules = []
+        for sheet, settings in dict(opts).items():
+            if isinstance(settings, str):
+                text = settings
+            else:
+                parts = []
+                for key, value in dict(settings).items():
+                    key = str(key).replace("_", "-")
+                    if value is None:
+                        value = "none"
+                    elif isinstance(value, bool):
+                        value = "true" if value else "false"
+                    parts.append(f"{key}={value}")
+                text = ",".join(parts)
+            rules.append(f"{sheet}:{text}")
+        return rules
 
     def _native_kwargs(self) -> dict:
         dirs = [str(d) for d in self.font_dirs]
@@ -114,6 +152,7 @@ class ConversionOptions:
             "language": self.language,
             "sheet_layout": self.sheet_layout,
             "min_font": float(self.sheet_min_font),
+            "sheet_rules": self.sheet_rules(),
         }
 
     @property

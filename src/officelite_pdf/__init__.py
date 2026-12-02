@@ -107,6 +107,42 @@ def convert_to_images(
     return conv.convert_bytes(source).images or []
 
 
+def describe_sheets(
+    source: Union[str, Path, bytes, bytearray, memoryview, BinaryIO],
+    *,
+    options: Optional[ConversionOptions] = None,
+    filename_hint: Optional[str] = None,
+) -> list:
+    """How each sheet of a workbook is laid out with `options`, without converting.
+
+    Returns one dict per sheet: `index`, `name`, `hidden`, `layout` (asked for), `pattern` (what
+    was done: "rows", "columns", "grid", "flow", "one-page", "content", "print", "skipped" or
+    "empty"), `repeat_rows`, `repeat_cols` and `pages` - a list of `{"page": n, "range": "A1:K40"}`
+    telling which cells each output page shows. Word and PowerPoint files give an empty list.
+    """
+    import json
+
+    opts = options or ConversionOptions()
+    if isinstance(source, (str, Path)):
+        filename_hint = filename_hint or str(source)
+        data = Path(source).read_bytes()
+    else:
+        from .pool import _read_all
+
+        data = _read_all(source)
+    text = _native.describe_sheets(
+        data,
+        filename_hint,
+        image_format=opts.output_format.lower() if opts.is_image else None,
+        dpi=float(opts.dpi),
+        sheet_layout=opts.sheet_layout,
+        min_font=float(opts.sheet_min_font),
+        sheet_rules=opts.sheet_rules(),
+        font_dirs=opts._native_kwargs()["font_dirs"],
+    )
+    return json.loads(text)
+
+
 def available_font_families(font_dirs: Sequence[Union[str, Path]] = ()) -> list:
     """Font families the engine can use (normalised names)."""
     return _native.font_families([str(d) for d in font_dirs])
@@ -128,6 +164,7 @@ __all__ = [
     "convert_batch",
     "convert_bytes",
     "convert_to_images",
+    "describe_sheets",
     "detect_office_format",
     "get_current_rss_mb",
 ]

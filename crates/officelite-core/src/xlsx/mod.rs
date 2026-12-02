@@ -311,6 +311,18 @@ fn split_defined_name(text: &str) -> Vec<String> {
 }
 
 pub fn convert(zip: &Zip, ctx: &mut FontCtx, opts: &Options, ctl: &ParseCtl, emit: &mut EmitFn) -> Result<(), Error> {
+    let wb = open(zip, ctx)?;
+    render::render_workbook(&wb, ctx, opts, ctl, emit);
+    Ok(())
+}
+
+/// How each sheet would be laid out with `opts` (sheet names, patterns, page ranges).
+pub fn describe(zip: &Zip, ctx: &mut FontCtx, opts: &Options) -> Result<Vec<crate::sheet_rules::SheetReport>, Error> {
+    let wb = open(zip, ctx)?;
+    Ok(render::describe_workbook(&wb, ctx, opts))
+}
+
+fn open<'z>(zip: &'z Zip<'z>, ctx: &mut FontCtx) -> Result<Wb<'z>, Error> {
     let root_rels = Rels::load(zip, "");
     let wb_path = root_rels.first_of_type("/officeDocument").map(|s| s.to_string()).unwrap_or_else(|| "xl/workbook.xml".to_string());
     let wb_xml = zip.read_text(&wb_path).ok_or_else(|| Error::Malformed("workbook part is missing".into()))?;
@@ -396,8 +408,7 @@ pub fn convert(zip: &Zip, ctx: &mut FontCtx, opts: &Options, ctl: &ParseCtl, emi
         units: StdCell::new(0),
         overflow: StdCell::new(None),
     };
-    render::render_workbook(&wb, ctx, opts, ctl, emit);
-    Ok(())
+    Ok(wb)
 }
 
 #[cfg(test)]

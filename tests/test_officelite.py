@@ -43,6 +43,7 @@ from officelite_pdf import (  # noqa: E402
     convert,
     convert_batch,
     convert_bytes,
+    describe_sheets,
     detect_office_format,
 )
 from officelite_pdf.cli import main as cli_main  # noqa: E402
@@ -378,6 +379,38 @@ class OfficeLiteTestSuite(unittest.TestCase):
         self.assertGreater(float(content[0].mediabox.height), 841.89, "content page is taller than A4")
         with self.assertRaises(ValueError):
             ConversionOptions(sheet_layout="nope")
+
+    def test_sheet_options_and_description(self) -> None:
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "一覧"
+        ws.append([f"Head{c}" for c in range(6)])
+        for i in range(300):
+            ws.append([f"R{i}-{c}" for c in range(6)])
+        memo = wb.create_sheet("メモ")
+        memo["A1"] = "internal"
+        buf = BytesIO()
+        wb.save(buf)
+        raw = buf.getvalue()
+        opts = ConversionOptions(sheet_options={"一覧": {"layout": "rows", "repeat_rows": "1:1"}, "メモ": {"skip": True}})
+        sheets = describe_sheets(raw, options=opts)
+        self.assertEqual([s["name"] for s in sheets], ["一覧", "メモ"])
+        self.assertEqual(sheets[0]["pattern"], "rows")
+        self.assertEqual(sheets[0]["repeat_rows"], "1:1")
+        self.assertEqual(sheets[1]["pattern"], "skipped")
+        ranges = [p["range"] for p in sheets[0]["pages"]]
+        self.assertTrue(ranges[0].startswith("A1:F"), ranges)
+        pdf = PdfReader(BytesIO(convert_bytes(raw, options=opts)))
+        self.assertEqual(len(pdf.pages), len(ranges), "the description matches the output")
+        self.assertNotIn("internal", "".join(p.extract_text() for p in pdf.pages))
+        for page in pdf.pages:
+            self.assertIn("Head0", page.extract_text())
+        # Rule strings work too; mistakes are reported clearly.
+        self.assertEqual(describe_sheets(raw, options=ConversionOptions(sheet_options=["#2:skip"]))[1]["pattern"], "skipped")
+        with self.assertRaises(ValueError):
+            ConversionOptions(sheet_options={"一覧": {"layout": "zigzag"}})
+        with self.assertRaises(ValueError):
+            ConversionOptions(sheet_options={"一覧": {"colour": "red"}})
 
     def test_font_listing(self) -> None:
         fams = available_font_families()

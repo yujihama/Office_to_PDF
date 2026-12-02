@@ -72,6 +72,20 @@ figure img{width:100%;height:auto;display:block;background:#fff;border:1px solid
 figcaption{font-size:.8rem;color:var(--muted);text-align:center}
 footer{font-size:.8rem;color:var(--muted)}
 footer p+p{margin-top:6px}
+.sheetbox{margin-top:16px;border-top:1px solid var(--border);padding-top:14px}
+.sheetbox h3{font-size:.95rem;margin:0 0 4px}
+.tablewrap{overflow-x:auto;margin-top:10px}
+table.sheets{width:100%;border-collapse:collapse;font-size:.85rem}
+table.sheets th{text-align:left;font-weight:600;color:var(--muted);font-size:.78rem;padding:4px 6px;border-bottom:1px solid var(--border);white-space:nowrap}
+table.sheets td{padding:6px;border-bottom:1px solid var(--border);vertical-align:middle}
+table.sheets td.name{overflow-wrap:anywhere;min-width:7em}
+table.sheets td.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+table.sheets select{min-width:9.5em;padding:4px 6px}
+table.sheets input{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:4px 6px;width:7.5em}
+.pat{display:inline-block;background:var(--surface-2);border-radius:99px;padding:1px 8px;font-size:.78rem;white-space:nowrap}
+details{margin-top:12px;font-size:.85rem}
+summary{cursor:pointer;color:var(--muted)}
+textarea{width:100%;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:8px;margin:8px 0 4px;resize:vertical}
 [hidden]{display:none!important}
 @media (max-width:480px){h1{font-size:1.3rem}.pages{grid-template-columns:1fr}}
 </style>
@@ -117,6 +131,9 @@ footer p+p{margin-top:6px}
           <option value="0">印刷設定どおり</option>
           <option value="2">必ず1枚に収める</option>
           <option value="3">縮小せず中身の大きさで1枚</option>
+          <option value="4">縦長の表（列は1ページ幅、行で分割）</option>
+          <option value="5">横長の表（行は1ページ高さ、列で分割）</option>
+          <option value="6">フロー図（少し重ねて分割）</option>
         </select>
       </label>
       <label class="f">文書の言語（漢字の字形）
@@ -128,6 +145,23 @@ footer p+p{margin-top:6px}
           <option value="4">韓国語</option>
         </select>
       </label>
+    </div>
+
+    <div class="sheetbox" id="sheetBox" hidden>
+      <h3>シートごとの設定</h3>
+      <p class="msg">シートの中身に合わせて切り方を変えられます。「いまの切り方」は、現在の設定で実際に行われる切り方です。変更するとすぐに変換し直します。</p>
+      <div class="tablewrap">
+        <table class="sheets">
+          <thead><tr><th>シート</th><th>いまの切り方</th><th>ページ</th><th>切り方を指定</th><th>範囲（任意）</th></tr></thead>
+          <tbody id="sheetRows"></tbody>
+        </table>
+      </div>
+      <details>
+        <summary>設定を文字で書く（上級者向け）</summary>
+        <textarea id="rulesText" rows="4" spellcheck="false" placeholder="一覧:layout=rows,repeat-rows=1:2&#10;#3:layout=flow,overlap=15%&#10;メモ:skip"></textarea>
+        <p class="msg">1 行に 1 つ、「シート名:設定=値,設定=値」の形で書きます（シート名の代わりに #2 で 2 番目のシート、* で全シート）。設定できるもの：layout（print / auto / one-page / content / rows / columns / flow）、range（A1:K60 のように出力する範囲）、repeat-rows（1:2 のように毎ページ繰り返す行）、repeat-cols（A:B）、overlap（ページの重なり 10% など）、min-font（文字の最小サイズ）、skip（出力しない）。上の表の指定より後に適用されます。</p>
+        <button type="button" class="secondary" id="rulesApply">この設定で変換する</button>
+      </details>
     </div>
 
     <div class="actions">
@@ -172,7 +206,7 @@ footer p+p{margin-top:6px}
     ["NotoSansDevanagari-Regular.ttf", 229336], ["NotoSansThai-Regular.ttf", 37744],
     ["DejaVuSans.ttf", 759720],
   ];
-  const WASM = ["officelite.wasm", 2624493];
+  const WASM = ["officelite.wasm", 2667299];
   const SAMPLES = [
     ["report.docx", "Word 報告書"], ["sheet.xlsx", "Excel 表"], ["slides.pptx", "PowerPoint 40枚"],
     ["multilingual.docx", "多言語 Word"], ["multilingual.pptx", "多言語 PowerPoint"], ["arabic.docx", "アラビア語"],
@@ -183,6 +217,8 @@ footer p+p{margin-top:6px}
 
   let wasmModule = null, ex = null, fontBufs = [], faceCount = 0;
   let current = null;            // {name, bytes}
+  let sheetSel = {};             // sheet index -> {layout, range} chosen in the sheet table
+  let pageInfo = [];             // page number - 1 -> {sheet, range}
   let lastOutput = null;         // {name, ext, outs: Uint8Array[]}
   let fmt = 0, busy = false, downloadsP = null;
 
@@ -260,6 +296,73 @@ footer p+p{margin-top:6px}
     return { rc, info, outs, ms };
   }
 
+  function readInfo() { return JSON.parse(dec.decode(new Uint8Array(ex.memory.buffer, ex.ol_info_ptr(), ex.ol_info_len()))); }
+
+  // Per-sheet rules as text: the choices in the sheet table, then the hand-written lines.
+  function rulesText() {
+    const lines = [];
+    for (const [idx, v] of Object.entries(sheetSel)) {
+      const parts = [];
+      if (v.layout === "skip") parts.push("skip");
+      else if (v.layout) parts.push("layout=" + v.layout);
+      if (v.range && v.range.trim()) parts.push("range=" + v.range.trim().replace(/[,\s]/g, ""));
+      if (parts.length) lines.push("#" + idx + ":" + parts.join(","));
+    }
+    return lines.concat($("rulesText").value.split("\n")).join("\n");
+  }
+  function setRules(text) {
+    const b = enc.encode(text);
+    const p = put(b.length ? b : new Uint8Array(1));
+    const rc = ex.ol_set_sheet_rules(p, b.length);
+    ex.ol_free(p, Math.max(1, b.length));
+    if (rc !== 0) throw new Error("シートごとの設定に誤りがあります：" + (readInfo().error || ""));
+  }
+  function describe(bytes, name, format, dpi) {
+    const nb = enc.encode(name);
+    const dp = put(bytes), np = put(nb);
+    let rc;
+    try { rc = ex.ol_describe(dp, bytes.length, np, nb.length, format, dpi); }
+    catch (e) { ex = null; return null; }
+    ex.ol_free(dp, bytes.length); ex.ol_free(np, nb.length);
+    return rc === 0 ? readInfo().sheets : null;
+  }
+
+  const PATTERNS = {
+    rows: "縦長の表（行で分割）", columns: "横長の表（列で分割）", grid: "縦横に分割", flow: "フロー図（重ねて分割）",
+    "one-page": "1枚に収める", content: "中身の大きさ", print: "印刷設定どおり", skipped: "出力しない", empty: "空のシート",
+  };
+  const CHOICES = [["", "全体の設定に従う"], ["auto", "自動"], ["rows", "縦長の表"], ["columns", "横長の表"], ["flow", "フロー図"],
+    ["one-page", "1枚に収める"], ["content", "中身の大きさ"], ["print", "印刷設定どおり"], ["skip", "出力しない"]];
+
+  function showSheets(sheets) {
+    const body = $("sheetRows");
+    body.replaceChildren();
+    pageInfo = [];
+    const visible = (sheets || []).filter((s) => !s.hidden);
+    $("sheetBox").hidden = visible.length === 0;
+    for (const s of visible) {
+      for (const pg of s.pages) pageInfo[pg.page - 1] = { sheet: s.name, range: pg.range };
+      const tr = document.createElement("tr");
+      const name = document.createElement("td"); name.className = "name"; name.textContent = s.name;
+      const pat = document.createElement("td"); const chip = document.createElement("span"); chip.className = "pat";
+      chip.textContent = PATTERNS[s.pattern] || s.pattern; pat.append(chip);
+      const n = document.createElement("td"); n.className = "num"; n.textContent = s.pages.length ? s.pages.length + " ページ" : "–";
+      const sel = document.createElement("select"); sel.setAttribute("aria-label", s.name + " の切り方");
+      for (const [v, label] of CHOICES) { const o = document.createElement("option"); o.value = v; o.textContent = label; sel.append(o); }
+      const cur = sheetSel[s.index] || {};
+      sel.value = cur.layout || "";
+      const rg = document.createElement("input"); rg.type = "text"; rg.placeholder = "例 A1:K60"; rg.value = cur.range || "";
+      rg.setAttribute("aria-label", s.name + " の出力範囲");
+      const save = () => { sheetSel[s.index] = { layout: sel.value, range: rg.value }; run(); };
+      sel.addEventListener("change", save);
+      rg.addEventListener("change", save);
+      const c1 = document.createElement("td"); c1.append(sel);
+      const c2 = document.createElement("td"); c2.append(rg);
+      tr.append(name, pat, n, c1, c2);
+      body.append(tr);
+    }
+  }
+
   // ---------- UI ----------
   function fmtBytes(n) {
     if (n < 1024) return n + " B";
@@ -271,6 +374,7 @@ footer p+p{margin-top:6px}
 
   function setFile(name, bytes) {
     current = { name, bytes };
+    sheetSel = {};
     $("fname").textContent = name + "（" + fmtBytes(bytes.length) + "）";
     updateGo();
     if (faceCount) run();
@@ -321,6 +425,8 @@ footer p+p{margin-top:6px}
   });
   $("quality").addEventListener("input", () => { $("qVal").textContent = $("quality").value; });
   $("go").addEventListener("click", () => run());
+  $("rulesApply").addEventListener("click", () => run());
+  $("sheet").addEventListener("change", () => { if (current) run(); });
 
   function showError(msg) {
     $("result").hidden = false;
@@ -336,7 +442,10 @@ footer p+p{margin-top:6px}
     try {
       if (!ex) await instantiate();
       const dpi = +$("dpi").value, q = +$("quality").value, lang = +$("lang").value;
-      ex.ol_set_sheet_layout(+$("sheet").value, 7);
+      const applySettings = () => { ex.ol_set_sheet_layout(+$("sheet").value, 7); setRules(rulesText()); };
+      applySettings();
+      showSheets(/\.xls[xm]$/i.test(current.name) ? describe(current.bytes, current.name, fmt, dpi) : null);
+      if (!ex) { await instantiate(); applySettings(); }
       const res = convert(current.bytes, current.name, fmt, dpi, q, 0, lang);
       if (res.rc !== 0) { showError("変換できませんでした：" + (res.info.error || "不明なエラー")); return; }
       const ext = ["pdf", "png", "jpg"][fmt];
@@ -386,7 +495,8 @@ footer p+p{margin-top:6px}
     pics.forEach((p, i) => {
       const fig = document.createElement("figure");
       const cap = document.createElement("figcaption");
-      cap.textContent = (i + 1) + " ページ目";
+      const pi = pageInfo[i];
+      cap.textContent = (i + 1) + " ページ目" + (pi ? "・" + pi.sheet + " " + pi.range : "");
       fig.append(imgFrom(p, mime), cap);
       box.append(fig);
     });

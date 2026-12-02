@@ -122,8 +122,11 @@ cargo build --release
 | `--compress 0-9` | PDF の圧縮の強さ。小さいほど CPU を使わず、ファイルは大きくなります（既定 3） |
 | `--gridlines on/off` | Excel の枠線（目盛線）を強制的に出す／消す（既定：ブックの印刷設定どおり） |
 | `--fit-width` | 横に長い表を 1 ページの幅に縮めて収める |
-| `--sheet-layout print/auto/one-page/content` | Excel のページの割り付け方（既定 print。下の「Excel のページ割り」を参照） |
-| `--min-font PT` | `auto` のとき、縮小しても文字がこの大きさ（ポイント）を下回らないようにする（既定 7） |
+| `--sheet-layout 指定` | Excel のページの割り付け方（既定 print。下の「Excel のページ割り」を参照） |
+| `--min-font PT` | 自動系の割り付けで、縮小しても文字がこの大きさ（ポイント）を下回らないようにする（既定 7） |
+| `--sheet "シート:設定"` | シートごとの設定（何度でも指定可）。下の「シートごとの設定」を参照 |
+| `--sheet-rules FILE` | シートごとの設定をファイルから読む（1 行に 1 つ） |
+| `--describe` | 変換せずに、各シートがどう切られるか（シート名・切り方・各ページのセル範囲）を JSON で表示 |
 | `--max-pages N` | 先頭 N ページだけ変換（プレビュー用途） |
 | `--font-dir DIR` | フォントを探すフォルダを追加 |
 | `--lang ja/zh-CN/zh-TW/ko` | 漢字の字形を指定（既定：文書から自動判定） |
@@ -143,6 +146,9 @@ AI に読ませる・画面に表示するといった用途向けに、割り�
 | `auto` | 文字が読める大きさ（既定 7pt 以上）を保てるなら 1 枚に収める。無理なら区切りのよい所で分割する | AI への入力、画面での閲覧 |
 | `one-page` | 文字が小さくなっても必ず 1 シート 1 枚に収める | 全体像のサムネイル |
 | `content` | 縮小せず、中身の大きさそのままのページにする（とても大きいときだけ分割） | 大きなフロー図を拡大して見る、画像化 |
+| `rows` | **縦長の表**向け。列はすべて 1 ページの幅に収め、行だけで分割。見出し行を毎ページに付ける | 明細・一覧・ログ |
+| `columns` | **横長の表**向け。行はすべて 1 ページの高さに収め、列だけで分割。左端の列を毎ページに付ける | 工程表・ガントチャート・カレンダー |
+| `flow` | **フロー図**向け。読める大きさのタイルに分け、隣のページと少し（既定 10%）重ねる。図形のすき間で切り、帯ごとに図形のある所だけを出力 | フロー図・業務図・組織図 |
 
 `auto` の分割の仕方：
 
@@ -151,6 +157,50 @@ AI に読ませる・画面に表示するといった用途向けに、割り�
 - 切れ目は「空白の行」「見出しの直前」「表の終わり」を優先し、結合セルや図形の真ん中、文章の途中はなるべく避けます。
 - 見出しの行（印刷タイトル、ウィンドウ枠の固定、なければ先頭の見出し行）を各ページに繰り返します。
 - 背景の帯のような図形だけが載ったページは出力しません。
+- 図形が多く、セルの文字が少ないシートはフロー図と判断して `flow` の切り方にします。
+
+### シートごとの設定（`--sheet`）
+
+1 つのブックに「縦長の一覧」「横長の工程表」「フロー図」が混ざっていることはよくあります。シートごとに切り方や範囲を指定できます。
+
+```bash
+./target/release/officelite-pdf book.xlsx -o book.pdf --sheet-layout auto \
+  --sheet "一覧:layout=rows,repeat-rows=1:2" \
+  --sheet "工程表:layout=columns,repeat-cols=A:C" \
+  --sheet "#3:layout=flow,overlap=15%" \
+  --sheet "集計:range=A1:K60,layout=one-page" \
+  --sheet "作業用:skip"
+```
+
+- シートの指定：シート名、`#2`（左から 2 番目のタブ。非表示のシートも数える）、`*`（すべてのシート）。
+- 設定：
+  - `layout`：上の表の切り方
+  - `range`：出力する範囲。`A1:K60`、`A:K`（列全体）、`3:50`（行全体）
+  - `repeat-rows`：毎ページ繰り返す行（`1:2`）。`none` で繰り返さない
+  - `repeat-cols`：毎ページ繰り返す列（`A:B`）。`none` で繰り返さない
+  - `overlap`：隣のページとの重なり（`10%`）
+  - `min-font`：文字の最小サイズ
+  - `skip`：出力しない
+- 当てはまる設定が複数あるときは、後に書いたものが優先されます（`*` で全体を決め、個別のシートで上書きできます）。
+- Excel のシート名には `:` が使えないため、最初の `:` までがシート名です。
+
+### どのページにどのセルが載っているか（`--describe`）
+
+AI に画像を読ませるときに「この画像は〇〇シートの A41:F80」と添えられるよう、各ページのセル範囲を取り出せます。変換はしないので一瞬で終わります。
+
+```bash
+./target/release/officelite-pdf book.xlsx --sheet-layout auto --describe
+```
+
+```json
+[{"input": "book.xlsx", "sheets": [
+  {"index": 1, "name": "一覧", "hidden": false, "layout": "auto", "pattern": "rows",
+   "repeat_rows": "1:1", "repeat_cols": null,
+   "pages": [{"page": 1, "range": "A1:F45"}, {"page": 2, "range": "A46:F92"}]}
+]}]
+```
+
+`pattern` は実際に行われた切り方です（`rows` / `columns` / `grid`（縦横に分割）/ `flow` / `one-page` / `content` / `print` / `skipped` / `empty`）。
 
 ```bash
 ./target/release/officelite-pdf flow.xlsx -o flow.pdf --sheet-layout auto
@@ -222,8 +272,24 @@ with ConverterPool() as pool:
 opts = ConversionOptions(compress_level=1, sheet_fit_width=True, max_pages=3)
 pdf_bytes = convert_bytes(data, options=opts)
 
-# Excel を AI・画面向けに割り付ける（"print" / "auto" / "one-page" / "content"）
+# Excel を AI・画面向けに割り付ける（"print" / "auto" / "one-page" / "content" / "rows" / "columns" / "flow"）
 opts = ConversionOptions(sheet_layout="auto", sheet_min_font=7.0)
+
+# シートごとの設定（キーはシート名・"#2"・"*"）
+opts = ConversionOptions(
+    sheet_layout="auto",
+    sheet_options={
+        "一覧": {"layout": "rows", "repeat_rows": "1:2"},
+        "工程表": {"layout": "columns", "repeat_cols": "A:C"},
+        "#3": {"layout": "flow", "overlap": "15%"},
+        "作業用": {"skip": True},
+    },
+)
+
+# 各ページのセル範囲（変換はしない）
+from officelite_pdf import describe_sheets
+for sheet in describe_sheets("book.xlsx", options=opts):
+    print(sheet["name"], sheet["pattern"], [p["range"] for p in sheet["pages"]])
 ```
 
 v0.1 の API（`convert` / `convert_bytes` / `convert_batch` / `ConverterPool` / `AsyncConverterPool` / `OfficeConverter` / `ConversionOptions`）はそのまま使えます。
@@ -328,7 +394,8 @@ Noto / IPA / Liberation / Carlito など、主要な無償フォントは埋め�
 - 数式：計算結果が保存されていないブック（プログラムで作ったブック）は本ツールが計算（SUM、IF、VLOOKUP、ROUND、文字列関数、日付関数など約 50 種）
 - 文字のはみ出し表示（隣が空のとき）、数値が収まらないときの「###」表示、画像、グラフ、右から左のシート
 - シート上の図形（フロー図・テキストボックス・矢印やカギ線のコネクタ・グループ）。PowerPoint と同じ図形描画を使います
-- ページの割り付け方の切り替え（印刷設定どおり／自動／必ず 1 枚／中身の大きさ）。自動では読める文字の大きさを保ちながら、区切りのよい所で分割します
+- ページの割り付け方の切り替え（印刷設定どおり／自動／必ず 1 枚／中身の大きさ／縦長の表／横長の表／フロー図）。自動では読める文字の大きさを保ちながら、区切りのよい所で分割します
+- シートごとの設定（切り方・出力範囲・繰り返す見出し・重なり・出力しない）と、各ページのセル範囲の取り出し
 
 制限：条件付き書式、データバー、スパークライン、コメントは表示しません
 

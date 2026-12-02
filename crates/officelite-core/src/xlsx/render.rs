@@ -17,7 +17,9 @@ use crate::image::ImageSource;
 use crate::ir::{Cmd, Color, Dash, FontSpec, HAlign, Page, Paragraph, Stroke, TextBox, TextDir, TextSpan, VAlign};
 use crate::numfmt::format_general;
 use crate::text::layout_paragraph;
+use crate::sheet_rules::{settings_for, CellRange, SheetReport};
 use crate::{EmitFn, Options, ParseCtl, SheetLayout};
+use layout::Split;
 
 /// Horizontal cell padding in points.
 const PAD_X: f32 = 1.8;
@@ -60,6 +62,32 @@ struct Plan {
     /// Drawings with their rectangle in sheet coordinates (points from the top-left of A1).
     drawings: Vec<(Drawing, [f64; 4])>,
     gridlines: bool,
+    /// What was done with the sheet (see [`SheetReport::pattern`]).
+    pattern: &'static str,
+}
+
+/// Effective settings of one sheet: the global options with the matching per-sheet rules applied.
+pub(crate) struct SheetCfg {
+    layout: SheetLayout,
+    min_font: f32,
+    range: Option<CellRange>,
+    repeat_rows: Option<Option<(u32, u32)>>,
+    repeat_cols: Option<Option<(u32, u32)>>,
+    overlap: Option<f32>,
+    skip: bool,
+}
+
+fn sheet_cfg(wb: &Wb, si: u32, opts: &Options) -> SheetCfg {
+    let s = settings_for(&opts.sheet_rules, si + 1, &wb.sheets[si as usize].name);
+    SheetCfg {
+        layout: s.layout.unwrap_or(opts.sheet_layout),
+        min_font: s.min_font.unwrap_or(opts.sheet_min_font),
+        range: s.range,
+        repeat_rows: s.repeat_rows,
+        repeat_cols: s.repeat_cols,
+        overlap: s.overlap,
+        skip: s.skip.unwrap_or(false),
+    }
 }
 
 fn paper_size(code: u32) -> (f32, f32) {
@@ -152,7 +180,7 @@ fn slices(start: u32, end: u32, sizes: &[f32], avail: f32, title: Option<(u32, u
     out
 }
 
-fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut FxHashMap<String, Arc<ImageSource>>) -> Option<Plan> {
+fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, cfg: &SheetCfg, images: &mut FxHashMap<String, Arc<ImageSource>>) -> Option<Plan> {
     let data = wb.sheet_data(si);
     let info = &wb.sheets[si as usize];
     let styles = &wb.styles;
@@ -352,10 +380,15 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
         g.m[3] = 54.0;
     }
 
-    let auto = opts.sheet_layout != SheetLayout::Print;
+    let mut layout_mode = cfg.layout;
+    let auto = layout_mode != SheetLayout::Print;
     g.h_center = ps.h_center;
     g.v_center = ps.v_center;
-    let areas: Vec<Rect> = if info.print_areas.is_empty() {
+    let areas: Vec<Rect> = if let Some(r) = cfg.range {
+        // The range the caller asked for, limited to what the sheet has.
+        let (r1, c1) = (r.r1.min(max_r), r.c1.min(max_c));
+        vec![Rect { r1, c1, r2: r.r2.min(max_r).max(r1), c2: r.c2.min(max_c).max(c1) }]
+    } else if info.print_areas.is_empty() {
         if auto {
             vec![content_rect(&data, &drawings, &g, max_r, max_c)]
         } else {
@@ -371,10 +404,18 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
     if total_w <= 0.0 || total_h <= 0.0 {
         return None;
     }
-    // Repeated titles: the print titles, or (automatic layouts only) the frozen panes.
+    // A sheet that is mostly shapes is laid out as a diagram.
+    if layout_mode == SheetLayout::Auto && looks_like_flow(&data, &drawings, &areas[0]) {
+        layout_mode = SheetLayout::Flow;
+    }
+    let table_mode = matches!(layout_mode, SheetLayout::Auto | SheetLayout::Rows | SheetLayout::Columns);
+    // Repeated titles: the print titles, or (automatic table layouts only) the frozen panes.
     let mut title_rows = info.title_rows.filter(|t| t.0 <= max_r).map(|t| (t.0, t.1.min(max_r)));
     let mut title_cols = info.title_cols.filter(|t| t.0 <= max_c).map(|t| (t.0, t.1.min(max_c)));
-    if auto && opts.sheet_layout == SheetLayout::Auto {
+    if layout_mode == SheetLayout::Flow {
+        (title_rows, title_cols) = (None, None);
+    }
+    if table_mode {
         let a = &areas[0];
         if title_rows.is_none() && data.frozen_rows > 0 && data.frozen_rows >= a.r1 && data.frozen_rows < a.r2 {
             let t = (a.r1, data.frozen_rows);
@@ -397,6 +438,19 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
         if title_cols.is_none() && key_col && drawings.is_empty() && a.c2 > a.c1 && g.colw[a.c1 as usize] <= 150.0 {
             title_cols = Some((a.c1, a.c1));
         }
+        // A long table is never split by columns, a wide one never by rows.
+        match layout_mode {
+            SheetLayout::Rows => title_cols = None,
+            SheetLayout::Columns => title_rows = None,
+            _ => {}
+        }
+    }
+    // Headings the caller named win over everything else.
+    if let Some(t) = cfg.repeat_rows {
+        title_rows = t.filter(|t| t.0 <= max_r).map(|t| (t.0, t.1.min(max_r)));
+    }
+    if let Some(t) = cfg.repeat_cols {
+        title_cols = t.filter(|t| t.0 <= max_c).map(|t| (t.0, t.1.min(max_c)));
     }
     let title_h = title_rows.map(|t| (g.rowy[t.1 as usize + 1] - g.rowy[t.0 as usize]) as f32).unwrap_or(0.0);
     let title_w = title_cols.map(|t| (g.colx[t.1 as usize + 1] - g.colx[t.0 as usize]) as f32).unwrap_or(0.0);
@@ -404,9 +458,9 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
     let mut sizing: Option<layout::Sizing> = None;
     if auto {
         let base = base_font_size(wb, &data, &drawings, &areas[0]);
-        let sz = layout::choose(opts.sheet_layout, total_w, total_h, base, opts.sheet_min_font, (title_h, title_w), opts.max_page_side);
+        let sz = layout::choose(layout_mode, total_w, total_h, base, cfg.min_font, (title_h, title_w), opts.max_page_side);
         (g.page_w, g.page_h, g.m, g.scale, g.header_footer) = (sz.page_w, sz.page_h, sz.margins, sz.scale, sz.header_footer);
-        if !sz.split {
+        if sz.split == Split::None {
             g.h_center = true;
             g.v_center = false;
         }
@@ -434,11 +488,23 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
     let avail_h = avail_h0 / scale;
 
     // Costs of ending a page after each row / column (automatic split layouts only).
+    // Diagrams overlap their tiles a little so a shape cut at one edge is whole on the next page.
+    let overlap = cfg.overlap.unwrap_or(if layout_mode == SheetLayout::Flow { 0.1 } else { 0.0 });
+    // With overlapping pages a cut through a shape costs less (the shape is whole on the next page),
+    // so pages are filled more instead of ending early at a gap.
+    let soften = |mut c: (Vec<f32>, Vec<f32>)| {
+        if overlap > 0.0 {
+            let k = (1.0 - overlap * 6.0).max(0.25);
+            c.0.iter_mut().chain(c.1.iter_mut()).for_each(|v| *v *= k);
+        }
+        c
+    };
     let costs = match sizing {
-        Some(sz) if sz.split => Some(break_costs(wb, &data, &drawings, &g, &merge_of, &areas[0], (avail_w, avail_h))),
+        Some(sz) if sz.split != Split::None => Some(soften(break_costs(wb, &data, &drawings, &g, &merge_of, &areas[0], (avail_w, avail_h)))),
         _ => None,
     };
     let over_then_down = sizing.map(|s| s.over_then_down).unwrap_or(ps.over_then_down);
+    let split = sizing.map(|s| s.split);
 
     let mut pages: Vec<PageDef> = Vec::new();
     for a in &areas {
@@ -446,16 +512,67 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
             continue;
         }
         let (cs, rs) = match (&sizing, &costs) {
-            (Some(sz), _) if !sz.split => (vec![(a.c1, a.c2)], vec![(a.r1, a.r2)]),
-            (_, Some((rc, cc))) => (
-                layout::smart_slices(a.c1, a.c2, &g.colw, avail_w, title_cols, title_w, &data.col_breaks, cc),
-                layout::smart_slices(a.r1, a.r2, &g.rowh, avail_h, title_rows, title_h, &data.row_breaks, rc),
+            (Some(sz), _) if sz.split == Split::None => (vec![(a.c1, a.c2)], vec![(a.r1, a.r2)]),
+            (Some(sz), Some((rc, cc))) => (
+                if sz.split == Split::Rows { vec![(a.c1, a.c2)] } else { layout::smart_slices(a.c1, a.c2, &g.colw, avail_w, title_cols, title_w, &data.col_breaks, cc, avail_w * overlap) },
+                if sz.split == Split::Cols { vec![(a.r1, a.r2)] } else { layout::smart_slices(a.r1, a.r2, &g.rowh, avail_h, title_rows, title_h, &data.row_breaks, rc, avail_h * overlap) },
             ),
             _ => (
                 slices(a.c1, a.c2, &g.colw, avail_w, title_cols, title_w, &data.col_breaks),
                 slices(a.r1, a.r2, &g.rowh, avail_h, title_rows, title_h, &data.row_breaks),
             ),
         };
+        // Diagrams split across: each band of rows gets its own column cuts, fitted to what is
+        // drawn in that band, so a flow that wanders from lane to lane does not produce pages that
+        // show only empty lanes.
+        if layout_mode == SheetLayout::Flow && matches!(split, Some(Split::Both) | Some(Split::Cols)) {
+            let rs = if split == Some(Split::Cols) { vec![(a.r1, a.r2)] } else { rs };
+            let headers = lane_headers(&drawings, (avail_w, avail_h));
+            for band in &rs {
+                let band_area = Rect { r1: band.0, c1: a.c1, r2: band.1, c2: a.c2 };
+                let cc = soften(break_costs(wb, &data, &drawings, &g, &merge_of, &band_area, (avail_w, avail_h))).1;
+                let (y1, y2) = (g.rowy[band.0 as usize], g.rowy[band.1 as usize + 1]);
+                // Columns that hold something in this band (cells with a value, real shapes).
+                let mut marks: Vec<(u32, u32)> = Vec::new();
+                let lo = data.row_lower_bound(band.0);
+                for row in &data.rows[lo..] {
+                    if row.r > band.1 {
+                        break;
+                    }
+                    if row.hidden {
+                        continue;
+                    }
+                    for c in data.row_cells(row).iter().filter(|c| c.has_value() && c.col >= a.c1 && c.col <= a.c2) {
+                        marks.push((c.col, c.col));
+                    }
+                }
+                for (k, (d, r)) in drawings.iter().enumerate() {
+                    if headers[k] || is_backdrop(d, r, (avail_w, avail_h)) {
+                        continue;
+                    }
+                    let o = (r[1] + r[3]).min(y2) - r[1].max(y1);
+                    if r[1] < y2 && r[1] + r[3] > y1 && o >= (r[3] * 0.25).min(12.0) {
+                        let c1 = index_at(&g.colx, r[0], max_c).max(a.c1);
+                        let c2 = index_at(&g.colx, (r[0] + r[2] - 0.01).max(r[0]), max_c).min(a.c2);
+                        if c1 <= c2 {
+                            marks.push((c1, c2));
+                        }
+                    }
+                }
+                if marks.is_empty() {
+                    continue;
+                }
+                let lo_c = marks.iter().map(|m| m.0).min().unwrap_or(a.c1);
+                let hi_c = marks.iter().map(|m| m.1).max().unwrap_or(a.c2);
+                for cs in layout::smart_slices(lo_c, hi_c, &g.colw, avail_w, title_cols, title_w, &data.col_breaks, &cc, avail_w * overlap) {
+                    // Keep a page only if something starts or lies in its new (non-overlapping) part.
+                    if marks.iter().any(|m| m.1 >= cs.0 && m.0 <= cs.1) && g.colx[cs.1 as usize + 1] > g.colx[cs.0 as usize] {
+                        pages.push(PageDef { r1: band.0, r2: band.1, c1: cs.0, c2: cs.1 });
+                    }
+                }
+            }
+            continue;
+        }
         // Find the non-empty (row slice, column slice) pairs in one pass over the cells, so huge
         // sparse sheets do not have to test every page of the grid.
         let slice_of = |sl: &[(u32, u32)], n: u32| -> usize { sl.partition_point(|s| s.1 < n) };
@@ -518,7 +635,42 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
         return None;
     }
     let gridlines = opts.sheet_gridlines.unwrap_or(ps.gridlines);
-    Some(Plan { si, data: data.clone(), g, pages, title_rows, title_cols, merge_of, drawings, gridlines })
+    let pattern = match (layout_mode, split) {
+        (SheetLayout::Print, _) => "print",
+        (SheetLayout::Flow, _) => "flow",
+        (SheetLayout::Content, _) => "content",
+        (_, Some(Split::Rows)) => "rows",
+        (_, Some(Split::Cols)) => "columns",
+        (_, Some(Split::Both)) => "grid",
+        _ => "one-page",
+    };
+    Some(Plan { si, data: data.clone(), g, pages, title_rows, title_cols, merge_of, drawings, gridlines, pattern })
+}
+
+/// A sheet that is mostly shapes (a flow chart, an org chart, a layout sketch) rather than a table:
+/// at least four shapes, and at least one shape for every four filled cells. Text boxes inside a
+/// group count one by one; lines and pictures do not count.
+fn looks_like_flow(data: &SheetData, drawings: &[(Drawing, [f64; 4])], a: &Rect) -> bool {
+    let mut shapes = 0usize;
+    for (d, _) in drawings {
+        if let Content::Shapes(cmds, _, _) = &d.content {
+            if !d.line {
+                shapes += cmds.iter().filter(|c| matches!(c, Cmd::TextBox(_))).count().max(1);
+            }
+        }
+    }
+    if shapes < 4 {
+        return false;
+    }
+    let mut cells = 0usize;
+    let lo = data.row_lower_bound(a.r1);
+    for row in &data.rows[lo..] {
+        if row.r > a.r2 || cells > shapes * 4 {
+            break;
+        }
+        cells += data.row_cells(row).iter().filter(|c| c.has_value() && c.col >= a.c1 && c.col <= a.c2).count();
+    }
+    cells <= shapes * 4
 }
 
 /// Whether a drawing shows text (a shape with text, or any picture / chart).
@@ -533,6 +685,23 @@ fn drawing_has_text(d: &Drawing) -> bool {
 /// on its own it does not make a page worth printing in the automatic layouts.
 fn is_backdrop(d: &Drawing, r: &[f64; 4], avail: (f32, f32)) -> bool {
     matches!(d.content, Content::Shapes(..)) && (d.line || ((r[2] > avail.0 as f64 || r[3] > avail.1 as f64) && !drawing_has_text(d)))
+}
+
+/// Title boxes of swimlanes: a labelled shape as wide as a lane background and sitting at its top.
+/// Such a box alone does not make a page worth printing.
+fn lane_headers(drawings: &[(Drawing, [f64; 4])], avail: (f32, f32)) -> Vec<bool> {
+    let lanes: Vec<&[f64; 4]> = drawings.iter().filter(|(d, r)| !d.line && is_backdrop(d, r, avail)).map(|(_, r)| r).collect();
+    drawings
+        .iter()
+        .map(|(d, r)| {
+            !d.line
+                && matches!(d.content, Content::Shapes(..))
+                && lanes.iter().any(|b| {
+                    let tol = (b[2] * 0.05).max(6.0);
+                    b[3] > r[3] * 3.0 && (r[0] - b[0]).abs() <= tol && (r[0] + r[2] - b[0] - b[2]).abs() <= tol && r[1] + r[3] >= b[1] - 2.0 && r[1] <= b[1] + b[3] * 0.1
+                })
+        })
+        .collect()
 }
 
 /// `(first row is a heading, first column is an index column)` for a table in `a`: the heading
@@ -754,7 +923,13 @@ fn break_costs(wb: &Wb, data: &SheetData, drawings: &[(Drawing, [f64; 4])], g: &
             below
         }
     };
+    let (ax1, ax2) = (g.colx[area.c1 as usize], g.colx[area.c2 as usize + 1]);
+    let (ay1, ay2) = (g.rowy[area.r1 as usize], g.rowy[area.r2 as usize + 1]);
     for (d, r) in drawings {
+        // Only drawings beside the area matter: a shape further down does not make a column
+        // boundary of this band of rows expensive, and vice versa.
+        let in_rows = r[1] < ay2 && r[1] + r[3] > ay1;
+        let in_cols = r[0] < ax2 && r[0] + r[2] > ax1;
         let line = d.line || r[2] < 2.5 || r[3] < 2.5;
         let text = drawing_has_text(d);
         // Cutting a picture, chart or labelled shape is bad; cutting a line or a plain background is not.
@@ -772,7 +947,7 @@ fn break_costs(wb: &Wb, data: &SheetData, drawings: &[(Drawing, [f64; 4])], g: &
             let frac = (2.0 * d / size.max(1.0)).min(1.0) as f32;
             crossing * if text { frac.max(0.5) } else { frac }
         };
-        if r[3] <= ah {
+        if r[3] <= ah && in_cols {
             for i in area.r1..area.r2 {
                 let y = g.rowy[i as usize + 1];
                 if y > r[1] + 1.0 && y < r[1] + r[3] - 1.0 {
@@ -780,7 +955,7 @@ fn break_costs(wb: &Wb, data: &SheetData, drawings: &[(Drawing, [f64; 4])], g: &
                 }
             }
         }
-        if r[2] <= aw {
+        if r[2] <= aw && in_rows {
             for i in area.c1..area.c2 {
                 let x = g.colx[i as usize + 1];
                 if x > r[0] + 1.0 && x < r[0] + r[2] - 1.0 {
@@ -788,7 +963,7 @@ fn break_costs(wb: &Wb, data: &SheetData, drawings: &[(Drawing, [f64; 4])], g: &
                 }
             }
         }
-        if r[2] >= cw * 0.5 {
+        if r[2] >= cw * 0.5 && in_cols {
             for y in [r[1], r[1] + r[3]] {
                 let i = nearest(&g.rowy, y, area.r1, area.r2);
                 if i >= area.r1 && i < area.r2 {
@@ -796,7 +971,7 @@ fn break_costs(wb: &Wb, data: &SheetData, drawings: &[(Drawing, [f64; 4])], g: &
                 }
             }
         }
-        if r[3] >= ch * 0.5 {
+        if r[3] >= ch * 0.5 && in_rows {
             for x in [r[0], r[0] + r[2]] {
                 let i = nearest(&g.colx, x, area.c1, area.c2);
                 if i >= area.c1 && i < area.c2 {
@@ -1587,6 +1762,48 @@ fn render_page(wb: &Wb, plan: &Plan, pd: &PageDef, ctx: &mut FontCtx, page_no: u
     page
 }
 
+/// The page plan of a sheet, or `None` when it is empty or skipped by a per-sheet rule.
+fn plan_sheet(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut FxHashMap<String, Arc<ImageSource>>) -> Option<Plan> {
+    let cfg = sheet_cfg(wb, si, opts);
+    if cfg.skip {
+        return None;
+    }
+    build_plan(wb, si, ctx, opts, &cfg, images)
+}
+
+/// How every sheet would be laid out, without drawing anything. Page numbers count the pages of
+/// the visible sheets in output order.
+pub(crate) fn describe_workbook(wb: &Wb, ctx: &mut FontCtx, opts: &Options) -> Vec<SheetReport> {
+    let mut images: FxHashMap<String, Arc<ImageSource>> = FxHashMap::default();
+    let mut out = Vec::new();
+    let mut page = 0usize;
+    for si in 0..wb.sheets.len() as u32 {
+        let info = &wb.sheets[si as usize];
+        let cfg = sheet_cfg(wb, si, opts);
+        let mut rep = SheetReport { index: si + 1, name: info.name.clone(), hidden: !info.visible, layout: cfg.layout, pattern: "skipped", repeat_rows: None, repeat_cols: None, pages: Vec::new() };
+        if info.visible && !cfg.skip {
+            match build_plan(wb, si, ctx, opts, &cfg, &mut images) {
+                Some(p) => {
+                    rep.pattern = p.pattern;
+                    // Headings only count in the directions the sheet is actually split.
+                    let by_rows = matches!(p.pattern, "rows" | "grid" | "print" | "content");
+                    let by_cols = matches!(p.pattern, "columns" | "grid" | "print" | "content");
+                    rep.repeat_rows = p.title_rows.filter(|_| by_rows);
+                    rep.repeat_cols = p.title_cols.filter(|_| by_cols);
+                    for pd in &p.pages {
+                        page += 1;
+                        rep.pages.push((page, CellRange { r1: pd.r1, c1: pd.c1, r2: pd.r2, c2: pd.c2 }));
+                    }
+                }
+                None => rep.pattern = "empty",
+            }
+            wb.release(si);
+        }
+        out.push(rep);
+    }
+    out
+}
+
 pub(crate) fn render_workbook(wb: &Wb, ctx: &mut FontCtx, opts: &Options, ctl: &ParseCtl, emit: &mut EmitFn) {
     let visible: Vec<u32> = (0..wb.sheets.len() as u32).filter(|i| wb.sheets[*i as usize].visible).collect();
     let mut images: FxHashMap<String, Arc<ImageSource>> = FxHashMap::default();
@@ -1601,7 +1818,7 @@ pub(crate) fn render_workbook(wb: &Wb, ctx: &mut FontCtx, opts: &Options, ctl: &
         let si = visible[vi];
         let plan = match plans[vi].take() {
             Some(p) => p,
-            None => build_plan(wb, si, ctx, opts, &mut images),
+            None => plan_sheet(wb, si, ctx, opts, &mut images),
         };
         let Some(plan) = plan else {
             wb.release(si);
@@ -1613,7 +1830,7 @@ pub(crate) fn render_workbook(wb: &Wb, ctx: &mut FontCtx, opts: &Options, ctl: &
             let mut n = emitted + plan.pages.len();
             for vj in vi + 1..visible.len() {
                 if plans[vj].is_none() {
-                    plans[vj] = Some(build_plan(wb, visible[vj], ctx, opts, &mut images));
+                    plans[vj] = Some(plan_sheet(wb, visible[vj], ctx, opts, &mut images));
                 }
                 n += plans[vj].as_ref().and_then(|p| p.as_ref()).map(|p| p.pages.len()).unwrap_or(0);
             }
