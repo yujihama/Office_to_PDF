@@ -808,7 +808,7 @@ fn parse_header_footer(src: &str, h: &HeaderCtx) -> [String; 3] {
 }
 
 fn now_strings() -> (String, String) {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let secs = crate::now_unix_secs();
     let (y, m, d, _) = crate::numfmt::serial_to_ymd((secs / 86400) as i64 + 25569, false);
     let t = secs % 86400;
     (format!("{}/{}/{}", y, m, d), format!("{}:{:02}", t / 3600, (t / 60) % 60))

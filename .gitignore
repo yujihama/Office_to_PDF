@@ -8,3 +8,4 @@ build/
 *.so
 *.pdf.tmp*
 benchmarks/corpus/
+demo/site/

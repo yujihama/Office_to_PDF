@@ -1,0 +1,13 @@
+[package]
+name = "officelite-wasm"
+description = "WebAssembly build of the officelite Office-to-PDF engine (plain C ABI, no bindings generator)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+officelite-core = { path = "../officelite-core", default-features = false }

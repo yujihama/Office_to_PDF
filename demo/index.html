@@ -1,0 +1,450 @@
+<title>Office変換デモ</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<style>
+/* Plan: a single-column tool page. Top: what this is + engine loading state.
+   Middle: pick a file (drop zone + sample chips) and output options.
+   Bottom: result numbers, save button, page previews.
+   Quiet neutral surfaces, one accent for the primary action. */
+:root{
+  --bg:#f6f7f9; --surface:#ffffff; --surface-2:#eef0f4; --text:#1b1f24; --muted:#5b6470;
+  --border:#d9dde3; --accent:#2457c5; --accent-text:#ffffff; --accent-soft:#e6edfb;
+  --ok:#1f7a4d; --err:#b3261e; --err-soft:#fbeaea; --shadow:0 1px 2px rgba(0,0,0,.06);
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --bg:#121417; --surface:#1b1e23; --surface-2:#252a31; --text:#e7eaee; --muted:#9aa3ae;
+    --border:#333943; --accent:#7ea3ff; --accent-text:#0d1526; --accent-soft:#1f2b45;
+    --ok:#5cc595; --err:#ff8a80; --err-soft:#3a1f1f; --shadow:none; color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#121417; --surface:#1b1e23; --surface-2:#252a31; --text:#e7eaee; --muted:#9aa3ae;
+  --border:#333943; --accent:#7ea3ff; --accent-text:#0d1526; --accent-soft:#1f2b45;
+  --ok:#5cc595; --err:#ff8a80; --err-soft:#3a1f1f; --shadow:none; color-scheme:dark;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--text);font:15px/1.6 system-ui,-apple-system,"Segoe UI","Hiragino Sans","Noto Sans JP",sans-serif;
+  padding:24px max(16px,env(safe-area-inset-right)) 48px max(16px,env(safe-area-inset-left))}
+main{max-width:880px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+h1{font-size:1.5rem;line-height:1.3;margin:0 0 4px}
+h2{font-size:1rem;margin:0 0 12px}
+p{margin:0}
+.lead{color:var(--muted)}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:16px;box-shadow:var(--shadow)}
+.status{display:flex;align-items:center;gap:12px;font-size:.9rem;color:var(--muted)}
+.bar{flex:1;height:6px;background:var(--surface-2);border-radius:99px;overflow:hidden;min-width:80px}
+.bar>i{display:block;height:100%;width:0;background:var(--accent);transition:width .2s}
+.status.ready .bar{display:none}
+.status.ready b{color:var(--ok)}
+.drop{border:2px dashed var(--border);border-radius:10px;padding:20px 16px;text-align:center;cursor:pointer;color:var(--muted);transition:border-color .15s,background .15s}
+.drop:hover,.drop.over{border-color:var(--accent);background:var(--accent-soft)}
+.drop strong{color:var(--text)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}
+.chips span{font-size:.85rem;color:var(--muted);margin-right:4px}
+button{font:inherit;color:inherit}
+.chip{border:1px solid var(--border);background:var(--surface-2);border-radius:99px;padding:4px 12px;font-size:.85rem;cursor:pointer}
+.chip:hover{border-color:var(--accent)}
+.opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px 16px;margin-top:16px}
+label.f{display:flex;flex-direction:column;gap:4px;font-size:.85rem;color:var(--muted)}
+select,input[type=range]{font:inherit;color:var(--text);width:100%}
+select{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:6px 8px}
+.seg{display:flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.seg button{flex:1;border:0;background:var(--surface);padding:6px 0;cursor:pointer;font-size:.9rem}
+.seg button+button{border-left:1px solid var(--border)}
+.seg button[aria-pressed=true]{background:var(--accent);color:var(--accent-text)}
+.actions{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:16px}
+.primary{background:var(--accent);color:var(--accent-text);border:0;border-radius:8px;padding:8px 18px;font-weight:600;cursor:pointer}
+.primary:disabled{opacity:.45;cursor:default}
+.secondary{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:8px 16px;cursor:pointer}
+.secondary:hover{border-color:var(--accent)}
+.fname{font-size:.9rem;color:var(--muted);overflow-wrap:anywhere}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px;margin-bottom:12px}
+.stat{background:var(--surface-2);border-radius:8px;padding:8px 12px}
+.stat div:first-child{font-size:.8rem;color:var(--muted)}
+.stat div:last-child{font-size:1.15rem;font-weight:600;font-variant-numeric:tabular-nums}
+.msg{font-size:.9rem;color:var(--muted)}
+.err{background:var(--err-soft);color:var(--err);border-radius:8px;padding:8px 12px;font-size:.9rem}
+.pages{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px;margin-top:16px}
+figure{margin:0;display:flex;flex-direction:column;gap:6px}
+figure img{width:100%;height:auto;display:block;background:#fff;border:1px solid var(--border);border-radius:4px}
+figcaption{font-size:.8rem;color:var(--muted);text-align:center}
+footer{font-size:.8rem;color:var(--muted)}
+footer p+p{margin-top:6px}
+[hidden]{display:none!important}
+@media (max-width:480px){h1{font-size:1.3rem}.pages{grid-template-columns:1fr}}
+</style>
+
+<main>
+  <header>
+    <h1>Office → PDF / 画像 変換デモ</h1>
+    <p class="lead">Word・Excel・PowerPoint のファイルを、このブラウザの中だけで PDF や画像に変換します。ファイルはどこにも送信されません。</p>
+  </header>
+
+  <div class="card status" id="status"><span id="statusText">変換エンジンを読み込んでいます…</span><div class="bar"><i id="barFill"></i></div></div>
+
+  <section class="card">
+    <h2>1. ファイルを選ぶ</h2>
+    <div class="drop" id="drop" role="button" tabindex="0">
+      <strong>ここにファイルをドロップ</strong>、またはクリックして選択<br>
+      <span style="font-size:.85rem">.docx / .xlsx / .pptx に対応</span>
+    </div>
+    <input type="file" id="file" accept=".docx,.xlsx,.pptx,.docm,.xlsm,.pptm" hidden>
+    <div class="chips" id="samples"><span>サンプル：</span></div>
+
+    <div class="opts">
+      <div class="f" style="display:flex;flex-direction:column;gap:4px;font-size:.85rem;color:var(--muted)">出力形式
+        <div class="seg" id="fmt" role="group" aria-label="出力形式">
+          <button type="button" data-v="0" aria-pressed="true">PDF</button>
+          <button type="button" data-v="1" aria-pressed="false">PNG</button>
+          <button type="button" data-v="2" aria-pressed="false">JPEG</button>
+        </div>
+      </div>
+      <label class="f" id="dpiWrap" hidden>解像度
+        <select id="dpi">
+          <option value="72">72 dpi（画面向け・軽い）</option>
+          <option value="150" selected>150 dpi（標準）</option>
+          <option value="300">300 dpi（印刷向け）</option>
+        </select>
+      </label>
+      <label class="f" id="qWrap" hidden>JPEG 画質：<span id="qVal">90</span>
+        <input type="range" id="quality" min="40" max="100" value="90">
+      </label>
+      <label class="f">文書の言語（漢字の字形）
+        <select id="lang">
+          <option value="0">自動判定</option>
+          <option value="1">日本語</option>
+          <option value="2">中国語（簡体字）</option>
+          <option value="3">中国語（繁体字）</option>
+          <option value="4">韓国語</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="actions">
+      <button class="primary" id="go" disabled>変換する</button>
+      <span class="fname" id="fname">ファイルが選ばれていません</span>
+    </div>
+  </section>
+
+  <section class="card" id="result" hidden>
+    <h2>2. 結果</h2>
+    <div class="err" id="err" hidden></div>
+    <div id="ok">
+      <div class="stats">
+        <div class="stat"><div>変換にかかった時間</div><div id="sTime">–</div></div>
+        <div class="stat"><div>ページ数</div><div id="sPages">–</div></div>
+        <div class="stat"><div>出力サイズ</div><div id="sSize">–</div></div>
+        <div class="stat"><div>元ファイル</div><div id="sIn">–</div></div>
+      </div>
+      <div class="actions" style="margin-top:0">
+        <button class="primary" id="save">保存する</button>
+        <span class="msg" id="saveMsg"></span>
+      </div>
+      <div class="pages" id="pages"></div>
+      <p class="msg" id="more" hidden></p>
+    </div>
+  </section>
+
+  <footer>
+    <p>変換エンジンは Rust で書かれた本体を WebAssembly にしたもので、デスクトップ版・サーバー版と同じ処理を行います。時間はお使いの端末で計測した値です。</p>
+    <p>このデモには容量の都合で一部のフォントだけを入れています（Noto Sans CJK JP の常用文字分・Liberation・Carlito・Noto 各種・DejaVu Sans。いずれも商用利用可能な SIL OFL などのライセンス）。文書で指定されたフォントがない場合は似た書体で代用します。</p>
+  </footer>
+</main>
+
+<script>
+(() => {
+  const FONTS = [
+    ["NotoSansCJKjp-Regular.otf", 4612280], ["NotoSansCJKjp-Bold.otf", 4657492],
+    ["LiberationSans-Regular.ttf", 410820], ["LiberationSans-Bold.ttf", 414568],
+    ["LiberationSerif-Regular.ttf", 393692], ["LiberationSerif-Bold.ttf", 370196],
+    ["Carlito-Regular.ttf", 628032], ["Carlito-Bold.ttf", 682468],
+    ["NotoSansArabic-Regular.ttf", 244072], ["NotoSansHebrew-Regular.ttf", 26892],
+    ["NotoSansDevanagari-Regular.ttf", 229336], ["NotoSansThai-Regular.ttf", 37744],
+    ["DejaVuSans.ttf", 759720],
+  ];
+  const WASM = ["officelite.wasm", 2591411];
+  const SAMPLES = [
+    ["report.docx", "Word 報告書"], ["sheet.xlsx", "Excel 表"], ["slides.pptx", "PowerPoint 40枚"],
+    ["multilingual.docx", "多言語 Word"], ["multilingual.pptx", "多言語 PowerPoint"], ["arabic.docx", "アラビア語"],
+  ];
+  const PREVIEW_DPI = 72, PREVIEW_MAX = 24;
+  const $ = (id) => document.getElementById(id);
+  const enc = new TextEncoder(), dec = new TextDecoder();
+
+  let wasmModule = null, ex = null, fontBufs = [], faceCount = 0;
+  let current = null;            // {name, bytes}
+  let lastOutput = null;         // {name, ext, outs: Uint8Array[]}
+  let fmt = 0, busy = false, downloadsP = null;
+
+  // ---------- loading ----------
+  let loadedBytes = 0;
+  const totalBytes = WASM[1] + FONTS.reduce((s, f) => s + f[1], 0);
+  function progress(n) { loadedBytes += n; $("barFill").style.width = Math.min(100, loadedBytes / totalBytes * 100).toFixed(1) + "%"; }
+
+  async function fetchGz(url, expected) {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(url + " を読み込めませんでした (" + r.status + ")");
+    const buf = await r.arrayBuffer();
+    progress(expected);
+    const u8 = new Uint8Array(buf);
+    if (u8[0] !== 0x1f || u8[1] !== 0x8b) return u8;   // already decoded by the server
+    const ds = new Blob([u8]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return new Uint8Array(await new Response(ds).arrayBuffer());
+  }
+
+  function put(bytes) {
+    const p = ex.ol_alloc(bytes.length);
+    new Uint8Array(ex.memory.buffer, p, bytes.length).set(bytes);
+    return p;
+  }
+
+  async function instantiate() {
+    const inst = await WebAssembly.instantiate(wasmModule, {});
+    ex = inst.exports;
+    for (const b of fontBufs) ex.ol_add_font(put(b), b.length);
+    faceCount = ex.ol_init_fonts();
+  }
+
+  async function boot() {
+    try {
+      const wasmP = fetchGz(WASM[0], WASM[1]).then((b) => WebAssembly.compile(b));
+      const fontPs = FONTS.map(([n, sz]) => fetchGz("fonts/" + n, sz));
+      wasmModule = await wasmP;
+      fontBufs = await Promise.all(fontPs);
+      const t0 = performance.now();
+      await instantiate();
+      const ms = performance.now() - t0;
+      $("status").classList.add("ready");
+      $("statusText").innerHTML = "";
+      const b = document.createElement("b"); b.textContent = "準備完了";
+      $("statusText").append(b, "　フォント " + faceCount + " 書体を読み込みました（初期化 " + ms.toFixed(0) + " ミリ秒）");
+      updateGo();
+    } catch (e) {
+      $("statusText").textContent = "読み込みに失敗しました：" + (e && e.message || e);
+      $("status").querySelector(".bar").hidden = true;
+    }
+  }
+
+  // ---------- engine call ----------
+  function convert(bytes, name, format, dpi, quality, maxPages, lang) {
+    const nb = enc.encode(name);
+    const dp = put(bytes), np = put(nb);
+    const t0 = performance.now();
+    let rc;
+    try {
+      rc = ex.ol_convert(dp, bytes.length, np, nb.length, format, dpi, quality, maxPages, lang, Date.now() / 1000);
+    } catch (e) {
+      // A crash inside the engine leaves its memory unusable: start a fresh copy.
+      ex = null;
+      throw Object.assign(new Error("変換中にエンジンが停止しました。このファイルの内容に未対応の部分がある可能性があります。"), { trap: true });
+    }
+    const ms = performance.now() - t0;
+    ex.ol_free(dp, bytes.length); ex.ol_free(np, nb.length);
+    const info = JSON.parse(dec.decode(new Uint8Array(ex.memory.buffer, ex.ol_info_ptr(), ex.ol_info_len())));
+    const outs = [];
+    if (rc === 0) {
+      const n = ex.ol_out_count();
+      for (let i = 0; i < n; i++) outs.push(new Uint8Array(ex.memory.buffer, ex.ol_out_ptr(i), ex.ol_out_len(i)).slice());
+    }
+    ex.ol_clear();
+    return { rc, info, outs, ms };
+  }
+
+  // ---------- UI ----------
+  function fmtBytes(n) {
+    if (n < 1024) return n + " B";
+    if (n < 1048576) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + " KB";
+    return (n / 1048576).toFixed(1) + " MB";
+  }
+  function fmtMs(ms) { return ms < 1000 ? ms.toFixed(0) + " ミリ秒" : (ms / 1000).toFixed(2) + " 秒"; }
+  function updateGo() { $("go").disabled = !ex && !wasmModule || !current || busy || !faceCount; }
+
+  function setFile(name, bytes) {
+    current = { name, bytes };
+    $("fname").textContent = name + "（" + fmtBytes(bytes.length) + "）";
+    updateGo();
+    if (faceCount) run();
+  }
+
+  $("drop").addEventListener("click", () => $("file").click());
+  $("drop").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("file").click(); } });
+  $("file").addEventListener("change", async () => {
+    const f = $("file").files[0];
+    if (f) setFile(f.name, new Uint8Array(await f.arrayBuffer()));
+    $("file").value = "";
+  });
+  for (const ev of ["dragenter", "dragover"]) $("drop").addEventListener(ev, (e) => { e.preventDefault(); $("drop").classList.add("over"); });
+  for (const ev of ["dragleave", "drop"]) $("drop").addEventListener(ev, () => $("drop").classList.remove("over"));
+  $("drop").addEventListener("drop", async (e) => {
+    e.preventDefault();
+    const f = e.dataTransfer.files[0];
+    if (f) setFile(f.name, new Uint8Array(await f.arrayBuffer()));
+  });
+
+  let samplesP = null;
+  function loadSamples() {
+    if (!samplesP) samplesP = fetch("samples.json").then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); });
+    samplesP.catch(() => { samplesP = null; });
+    return samplesP;
+  }
+  for (const [file, label] of SAMPLES) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "chip"; b.textContent = label;
+    b.addEventListener("click", async () => {
+      try {
+        const all = await loadSamples();
+        const bin = atob(all[file]);
+        const u8 = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+        setFile(file, u8);
+      } catch (e) { showError("サンプルを読み込めませんでした：" + e.message); }
+    });
+    $("samples").append(b);
+  }
+
+  $("fmt").addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    fmt = +b.dataset.v;
+    for (const x of $("fmt").children) x.setAttribute("aria-pressed", String(x === b));
+    $("dpiWrap").hidden = fmt === 0;
+    $("qWrap").hidden = fmt !== 2;
+  });
+  $("quality").addEventListener("input", () => { $("qVal").textContent = $("quality").value; });
+  $("go").addEventListener("click", () => run());
+
+  function showError(msg) {
+    $("result").hidden = false;
+    $("err").hidden = false; $("err").textContent = msg;
+    $("ok").hidden = true;
+  }
+
+  async function run() {
+    if (!current || busy) return;
+    busy = true; updateGo();
+    $("go").textContent = "変換中…";
+    await new Promise((r) => setTimeout(r, 30));   // let the label paint first
+    try {
+      if (!ex) await instantiate();
+      const dpi = +$("dpi").value, q = +$("quality").value, lang = +$("lang").value;
+      const res = convert(current.bytes, current.name, fmt, dpi, q, 0, lang);
+      if (res.rc !== 0) { showError("変換できませんでした：" + (res.info.error || "不明なエラー")); return; }
+      const ext = ["pdf", "png", "jpg"][fmt];
+      const base = current.name.replace(/\.[^.]+$/, "");
+      lastOutput = { base, ext, outs: res.outs };
+      const total = res.outs.reduce((s, o) => s + o.length, 0);
+      $("result").hidden = false; $("err").hidden = true; $("ok").hidden = false;
+      $("sTime").textContent = fmtMs(res.ms);
+      $("sPages").textContent = res.info.pages + " ページ";
+      $("sSize").textContent = fmtBytes(total) + (res.outs.length > 1 ? "（" + res.outs.length + " 枚）" : "");
+      $("sIn").textContent = fmtBytes(current.bytes.length);
+      $("save").textContent = fmt === 0 ? "PDF を保存" : res.outs.length > 1 ? "画像をまとめて保存（ZIP）" : "画像を保存";
+      $("saveMsg").textContent = "";
+      await renderPreview(res, lang);
+      $("result").scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (e) {
+      showError(e.message || String(e));
+    } finally {
+      busy = false; $("go").textContent = "変換する"; updateGo();
+    }
+  }
+
+  function imgFrom(bytes, mime) {
+    const img = document.createElement("img");
+    img.alt = ""; img.loading = "lazy";
+    const blob = new Blob([bytes], { type: mime });
+    img.src = URL.createObjectURL(blob);
+    img.onerror = () => {   // some viewers disallow blob: images; fall back to a data URL
+      img.onerror = null;
+      const fr = new FileReader(); fr.onload = () => { img.src = fr.result; }; fr.readAsDataURL(blob);
+    };
+    return img;
+  }
+
+  async function renderPreview(res, lang) {
+    const box = $("pages");
+    for (const img of box.querySelectorAll("img")) if (img.src.startsWith("blob:")) URL.revokeObjectURL(img.src);
+    box.replaceChildren();
+    let pics, mime;
+    if (fmt === 0) {
+      // A PDF cannot be shown inline here, so draw the same pages as small pictures.
+      const pv = convert(current.bytes, current.name, 1, PREVIEW_DPI, 90, PREVIEW_MAX, lang);
+      pics = pv.outs; mime = "image/png";
+    } else {
+      pics = res.outs.slice(0, PREVIEW_MAX); mime = fmt === 1 ? "image/png" : "image/jpeg";
+    }
+    pics.forEach((p, i) => {
+      const fig = document.createElement("figure");
+      const cap = document.createElement("figcaption");
+      cap.textContent = (i + 1) + " ページ目";
+      fig.append(imgFrom(p, mime), cap);
+      box.append(fig);
+    });
+    const more = res.info.pages - pics.length;
+    $("more").hidden = more <= 0;
+    $("more").textContent = more > 0 ? "プレビューは先頭 " + pics.length + " ページまで表示しています（保存すると全 " + res.info.pages + " ページが含まれます）。" : "";
+  }
+
+  // ---------- save ----------
+  const CRC = new Uint32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  function crc32(u8) { let c = 0xffffffff; for (let i = 0; i < u8.length; i++) c = CRC[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
+  function zip(files) {   // store-only ZIP; images are already compressed
+    const parts = [], central = []; let off = 0;
+    for (const { name, data } of files) {
+      const nb = enc.encode(name), crc = crc32(data);
+      const h = new DataView(new ArrayBuffer(30));
+      h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true);
+      h.setUint32(14, crc, true); h.setUint32(18, data.length, true); h.setUint32(22, data.length, true);
+      h.setUint16(26, nb.length, true);
+      parts.push(new Uint8Array(h.buffer), nb, data);
+      const c = new DataView(new ArrayBuffer(46));
+      c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true);
+      c.setUint32(16, crc, true); c.setUint32(20, data.length, true); c.setUint32(24, data.length, true);
+      c.setUint16(28, nb.length, true); c.setUint32(42, off, true);
+      central.push(new Uint8Array(c.buffer), nb);
+      off += 30 + nb.length + data.length;
+    }
+    const csize = central.reduce((s, x) => s + x.length, 0);
+    const e = new DataView(new ArrayBuffer(22));
+    e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true);
+    e.setUint32(12, csize, true); e.setUint32(16, off, true);
+    return new Blob([...parts, ...central, new Uint8Array(e.buffer)]);
+  }
+
+  function getDownloads() {
+    if (!downloadsP) downloadsP = (window.claude && window.claude.use) ? window.claude.use("downloads").catch(() => null) : Promise.resolve(null);
+    return downloadsP;
+  }
+  getDownloads().then((d) => {
+    if (!d) { $("save").hidden = true; $("saveMsg").textContent = "この表示では保存機能を使えません。"; }
+  });
+
+  $("save").addEventListener("click", async () => {
+    if (!lastOutput) return;
+    const d = await getDownloads();
+    if (!d) return;
+    const { base, ext, outs } = lastOutput;
+    let filename, data;
+    if (outs.length === 1) { filename = base + "." + ext; data = new Blob([outs[0]]); }
+    else {
+      const w = String(outs.length).length;
+      filename = base + "-" + ext + ".zip";
+      data = zip(outs.map((o, i) => ({ name: base + "-" + String(i + 1).padStart(w, "0") + "." + ext, data: o })));
+    }
+    try {
+      await d.save({ filename, data });
+      $("saveMsg").textContent = "保存しました：" + filename;
+    } catch (e) {
+      const code = e && e.code;
+      if (code === "declined") $("saveMsg").textContent = "保存を取りやめました。";
+      else if (code === "rate_limited") $("saveMsg").textContent = "少し待ってからもう一度お試しください。";
+      else if (code === "too_large") $("saveMsg").textContent = "ファイルが大きすぎて保存できません。解像度を下げてお試しください。";
+      else if (code === "host_unavailable") { $("save").hidden = true; $("saveMsg").textContent = "このアプリでは保存できません。ブラウザかパソコンで開いてください。"; }
+      else { $("save").hidden = true; $("saveMsg").textContent = "この表示では保存機能を使えません。"; }
+    }
+  });
+
+  boot();
+})();
+</script>

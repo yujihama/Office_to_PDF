@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/officelite-core", "crates/officelite-cli", "crates/officelite-py"]
+members = ["crates/officelite-core", "crates/officelite-cli", "crates/officelite-py", "crates/officelite-wasm"]
 # `cargo build` builds the engine and the CLI; the Python extension is built by maturin.
 default-members = ["crates/officelite-core", "crates/officelite-cli"]
 

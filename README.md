@@ -209,6 +209,18 @@ pip install fastapi uvicorn python-multipart
 python server.py --port 8080
 ```
 
+### 4. ブラウザだけで動かす（デモ）
+
+変換エンジンは WebAssembly（ブラウザで動く形式）にも組み立てられます。サーバーを用意しなくても、利用者のブラウザの中だけで変換が完結し、ファイルは外部に送られません。
+
+```bash
+demo/build.sh フォントを入れたフォルダ [サンプル文書のフォルダ]
+python3 -m http.server -d demo/site 8000
+```
+
+ブラウザ版はパソコンのフォントを使えないため、使うフォントをページと一緒に配る必要があります（`demo/index.html` の `FONTS` に一覧があります）。日本語フォントは容量が大きいので、常用文字だけに絞る（`pyftsubset` など）と読み込みが軽くなります。
+ブラウザ版の入口は `crates/officelite-wasm/` で、変換のたびに 1 つずつ処理します（並行処理はしません）。
+
 ---
 
 ## ライセンスについて
@@ -354,6 +366,8 @@ crates/officelite-core/   変換エンジン本体（Rust）
   src/raster.rs           画像（PNG / JPEG）の描画と書き出し
 crates/officelite-cli/    コマンド（officelite-pdf）
 crates/officelite-py/     Python 用の接続部分
+crates/officelite-wasm/   ブラウザ（WebAssembly）用の接続部分
+demo/                     ブラウザで動くデモ画面と組み立て手順
 src/officelite_pdf/       Python パッケージ（API・並行処理・コマンド）
 tests/                    自動テスト
 benchmarks/               LibreOffice との比較計測

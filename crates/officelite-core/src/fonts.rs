@@ -22,6 +22,8 @@ struct FaceEntry {
     italic: bool,
     /// Bit `b` set = the face has a glyph for the probe character of script bucket `b`.
     coverage: u64,
+    /// Font supplied in memory (`FontSystem::from_memory`) instead of a file.
+    data: Option<&'static [u8]>,
 }
 
 const UNKNOWN: u32 = u32::MAX;
@@ -208,13 +210,17 @@ struct Scanned {
 }
 
 fn scan_file(path: &Path) -> Vec<Scanned> {
-    let mut out = Vec::new();
-    let Ok(file) = std::fs::File::open(path) else { return out };
+    let Ok(file) = std::fs::File::open(path) else { return Vec::new() };
     // SAFETY: the mapping is read-only and dropped before this function returns.
-    let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else { return out };
-    let n = ttf_parser::fonts_in_collection(&map).unwrap_or(1);
+    let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else { return Vec::new() };
+    scan_data(&map, path, None)
+}
+
+fn scan_data(map: &[u8], path: &Path, data: Option<&'static [u8]>) -> Vec<Scanned> {
+    let mut out = Vec::new();
+    let n = ttf_parser::fonts_in_collection(map).unwrap_or(1);
     for index in 0..n {
-        let Ok(face) = ttf_parser::Face::parse(&map, index) else { continue };
+        let Ok(face) = ttf_parser::Face::parse(map, index) else { continue };
         let t = face.tables();
         // Only outline fonts the PDF subsetter can embed (no bitmap-only / CFF2 fonts).
         if t.glyf.is_none() && t.cff.is_none() {
@@ -250,7 +256,7 @@ fn scan_file(path: &Path) -> Vec<Scanned> {
             }
         }
         out.push(Scanned {
-            entry: FaceEntry { path: path.to_path_buf(), index, weight: face.weight().to_number(), italic: face.is_italic() || face.is_oblique(), coverage },
+            entry: FaceEntry { path: path.to_path_buf(), index, weight: face.weight().to_number(), italic: face.is_italic() || face.is_oblique(), coverage, data },
             families,
         });
     }
@@ -346,7 +352,7 @@ fn read_font_cache(path: &Path, stamps: &[FileStamp]) -> Option<Vec<Scanned>> {
                 if families.is_empty() {
                     return None;
                 }
-                out.push(Scanned { entry: FaceEntry { path: PathBuf::from(path), index, weight, italic, coverage }, families });
+                out.push(Scanned { entry: FaceEntry { path: PathBuf::from(path), index, weight, italic, coverage, data: None }, families });
             }
             _ => return None,
         }
@@ -427,6 +433,21 @@ impl FontSystem {
                 s
             }
         };
+        FontSystem::from_scanned(scanned)
+    }
+
+    /// Font system made of fonts held in memory (e.g. in a browser, where there are no system fonts).
+    /// The data is kept for the lifetime of the process.
+    pub fn from_memory(fonts: Vec<Vec<u8>>) -> FontSystem {
+        let mut scanned = Vec::new();
+        for (i, f) in fonts.into_iter().enumerate() {
+            let data: &'static [u8] = Box::leak(f.into_boxed_slice());
+            scanned.extend(scan_data(data, Path::new(&format!("memory-font-{}", i)), Some(data)));
+        }
+        FontSystem::from_scanned(scanned)
+    }
+
+    fn from_scanned(scanned: Vec<Scanned>) -> FontSystem {
         let mut faces = Vec::with_capacity(scanned.len());
         let mut by_family: FxHashMap<String, Vec<u16>> = FxHashMap::default();
         for s in scanned {
@@ -459,11 +480,16 @@ impl FontSystem {
         self.loaded[id as usize]
             .get_or_init(|| {
                 let e = &self.faces[id as usize];
-                let file = std::fs::File::open(&e.path).ok()?;
-                // SAFETY: read-only mapping of a font file. It is intentionally leaked so that the parsed
-                // face can borrow it for the lifetime of the process (fonts are loaded at most once each).
-                let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
-                let data: &'static [u8] = Box::leak(Box::new(map));
+                let data: &'static [u8] = match e.data {
+                    Some(d) => d,
+                    None => {
+                        let file = std::fs::File::open(&e.path).ok()?;
+                        // SAFETY: read-only mapping of a font file. It is intentionally leaked so that the parsed
+                        // face can borrow it for the lifetime of the process (fonts are loaded at most once each).
+                        let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+                        Box::leak(Box::new(map))
+                    }
+                };
                 let face = ttf_parser::Face::parse(data, e.index).ok()?;
                 let upem = face.units_per_em() as f32;
                 if upem <= 0.0 {

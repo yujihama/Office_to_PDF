@@ -34,6 +34,30 @@ use std::sync::Arc;
 use fonts::{FontCtx, FontSystem};
 use ir::Page;
 
+static CLOCK_OVERRIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Set the current time (seconds since 1970) used for date fields, e.g. a spreadsheet's `&D`
+/// header. Needed on platforms without a system clock (WebAssembly in a browser).
+pub fn set_clock(unix_secs: u64) {
+    CLOCK_OVERRIDE.store(unix_secs, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Current time in seconds since 1970 (the override from [`set_clock`] if one was set).
+pub fn now_unix_secs() -> u64 {
+    let o = CLOCK_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if o != 0 {
+        return o;
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        0
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     /// The input is not an OOXML package at all (wrong file type, legacy binary format, encrypted...).
