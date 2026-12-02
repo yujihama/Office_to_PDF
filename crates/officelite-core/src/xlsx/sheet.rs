@@ -129,6 +129,10 @@ pub struct SheetData {
     pub used: Option<Rect>,
     /// `sheetView@rightToLeft`: the sheet is mirrored (column A on the right).
     pub rtl: bool,
+    /// Frozen panes: number of rows / columns kept on screen (used as repeated titles by the
+    /// automatic page layout when the sheet has no print titles).
+    pub frozen_rows: u32,
+    pub frozen_cols: u32,
 }
 
 impl SheetData {
@@ -259,6 +263,7 @@ pub fn parse_sheet(xml: &str, styles: &Styles, date1904: bool) -> SheetData {
     let mut next_row = 1u32;
     let mut rows_sorted = true;
     let mut seen_view = false;
+    let mut in_first_view = false;
     let n_styles = styles.xfs.len() as u32;
 
     loop {
@@ -354,7 +359,14 @@ pub fn parse_sheet(xml: &str, styles: &Styles, date1904: bool) -> SheetData {
                 "colBreaks" if !empty => read_breaks(&mut sc, "colBreaks", &mut d.col_breaks),
                 "sheetView" if !seen_view => {
                     seen_view = true;
+                    in_first_view = !empty;
                     d.rtl = attr_bool(a, "rightToLeft").unwrap_or(false);
+                }
+                "pane" if in_first_view => {
+                    if matches!(attr(a, "state"), Some("frozen") | Some("frozenSplit")) {
+                        d.frozen_rows = attr_f(a, "ySplit").map(|v| v.max(0.0) as u32).unwrap_or(0).min(MAX_ROW);
+                        d.frozen_cols = attr_f(a, "xSplit").map(|v| v.max(0.0) as u32).unwrap_or(0).min(MAX_COL);
+                    }
                 }
                 "drawing" => {
                     // r:id — the only attribute whose local name is "id"
@@ -364,6 +376,7 @@ pub fn parse_sheet(xml: &str, styles: &Styles, date1904: bool) -> SheetData {
                 "conditionalFormatting" | "dataValidations" | "extLst" | "hyperlinks" if !empty => sc.skip(name),
                 _ => {}
             },
+            Tok::End { name: "sheetView" } => in_first_view = false,
             _ => {}
         }
     }

@@ -58,6 +58,14 @@ def main(argv: list | None = None) -> int:
     parser.add_argument("--compress", type=int, default=3, help="PDF compression level 0-9 (default 3).")
     parser.add_argument("--gridlines", choices=["on", "off"], default=None, help="Force spreadsheet gridlines on/off.")
     parser.add_argument("--fit-width", action="store_true", help="Shrink wide spreadsheets to one page width.")
+    parser.add_argument(
+        "--sheet-layout",
+        default="print",
+        choices=["print", "auto", "one-page", "content"],
+        help="Spreadsheet page layout: print (default, the workbook's settings), auto (one page while readable, "
+        "else readable pages split at natural boundaries), one-page, or content (one page as large as the sheet).",
+    )
+    parser.add_argument("--min-font", type=float, default=7.0, help="auto layout: smallest typical text size in points (default 7).")
     parser.add_argument("--max-pages", type=int, default=0, help="Stop after N pages per document.")
     parser.add_argument("--font-dir", action="append", default=[], help="Additional font directory (repeatable).")
     parser.add_argument("-f", "--format", default="pdf", choices=["pdf", "png", "jpeg", "jpg"], help="Output format; images are written one per page as <name>-1.png, ...")
@@ -81,6 +89,8 @@ def main(argv: list | None = None) -> int:
         compress_level=args.compress,
         sheet_gridlines=None if args.gridlines is None else args.gridlines == "on",
         sheet_fit_width=args.fit_width,
+        sheet_layout=args.sheet_layout,
+        sheet_min_font=args.min_font,
         max_pages=args.max_pages,
         font_dirs=tuple(args.font_dir),
         language=args.lang,

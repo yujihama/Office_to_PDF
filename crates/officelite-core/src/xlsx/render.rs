@@ -9,6 +9,7 @@ use rustc_hash::FxHashMap;
 use super::drawing::{load_drawings, Anchor, Content, Drawing, Marker};
 use super::sheet::{Cell, Rect, Row, SheetData, Val};
 use super::styles::{Border, CellStyle, Edge, B_DASHED, B_DOTTED, B_DOUBLE, B_HAIR, B_MEDIUM, B_MEDIUM_DASHED, B_THICK, HA, VA};
+use super::layout;
 use super::Wb;
 use crate::fonts::FontCtx;
 use crate::formula::Value;
@@ -16,7 +17,7 @@ use crate::image::ImageSource;
 use crate::ir::{Cmd, Color, Dash, FontSpec, HAlign, Page, Paragraph, Stroke, TextBox, TextDir, TextSpan, VAlign};
 use crate::numfmt::format_general;
 use crate::text::layout_paragraph;
-use crate::{EmitFn, Options, ParseCtl};
+use crate::{EmitFn, Options, ParseCtl, SheetLayout};
 
 /// Horizontal cell padding in points.
 const PAD_X: f32 = 1.8;
@@ -30,6 +31,9 @@ struct Geom {
     /// left, right, top, bottom, header, footer (points)
     m: [f32; 6],
     scale: f32,
+    h_center: bool,
+    v_center: bool,
+    header_footer: bool,
     colw: Vec<f32>,
     colx: Vec<f64>,
     rowh: Vec<f32>,
@@ -294,7 +298,7 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
         out
     };
     // colx[c] = left edge of column c (1-based); colx[max_c + 1] = right edge of the last column
-    let mut g = Geom { page_w: 0.0, page_h: 0.0, m: [0.0; 6], scale: 1.0, colx: prefix(&colw), rowy: prefix(&rowh), colw, rowh };
+    let mut g = Geom { page_w: 0.0, page_h: 0.0, m: [0.0; 6], scale: 1.0, h_center: false, v_center: false, header_footer: true, colx: prefix(&colw), rowy: prefix(&rowh), colw, rowh };
 
     // ---- drawings in sheet coordinates; grow the grid so they are fully covered
     let mut drawings: Vec<(Drawing, [f64; 4])> = Vec::new();
@@ -347,11 +351,16 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
         g.m[2] = 54.0;
         g.m[3] = 54.0;
     }
-    let avail_w0 = g.page_w - g.m[0] - g.m[1];
-    let avail_h0 = g.page_h - g.m[2] - g.m[3];
 
+    let auto = opts.sheet_layout != SheetLayout::Print;
+    g.h_center = ps.h_center;
+    g.v_center = ps.v_center;
     let areas: Vec<Rect> = if info.print_areas.is_empty() {
-        vec![Rect { r1: 1, c1: 1, r2: max_r, c2: max_c }]
+        if auto {
+            vec![content_rect(&data, &drawings, &g, max_r, max_c)]
+        } else {
+            vec![Rect { r1: 1, c1: 1, r2: max_r, c2: max_c }]
+        }
     } else {
         info.print_areas.iter().map(|a| Rect { r1: a.r1.min(max_r), c1: a.c1.min(max_c), r2: a.r2.min(max_r), c2: a.c2.min(max_c) }).collect()
     };
@@ -362,8 +371,52 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
     if total_w <= 0.0 || total_h <= 0.0 {
         return None;
     }
+    // Repeated titles: the print titles, or (automatic layouts only) the frozen panes.
+    let mut title_rows = info.title_rows.filter(|t| t.0 <= max_r).map(|t| (t.0, t.1.min(max_r)));
+    let mut title_cols = info.title_cols.filter(|t| t.0 <= max_c).map(|t| (t.0, t.1.min(max_c)));
+    if auto && opts.sheet_layout == SheetLayout::Auto {
+        let a = &areas[0];
+        if title_rows.is_none() && data.frozen_rows > 0 && data.frozen_rows >= a.r1 && data.frozen_rows < a.r2 {
+            let t = (a.r1, data.frozen_rows);
+            if (g.rowy[t.1 as usize + 1] - g.rowy[t.0 as usize]) as f32 <= total_h * 0.25 {
+                title_rows = Some(t);
+            }
+        }
+        if title_cols.is_none() && data.frozen_cols > 0 && data.frozen_cols >= a.c1 && data.frozen_cols < a.c2 {
+            let t = (a.c1, data.frozen_cols);
+            if (g.colx[t.1 as usize + 1] - g.colx[t.0 as usize]) as f32 <= total_w * 0.25 {
+                title_cols = Some(t);
+            }
+        }
+        // Tables without frozen panes: repeat a heading first row, and an index-like first column
+        // (narrow, filled on most rows) so every page of a split table can be read on its own.
+        let (heading_row, key_col) = table_titles(wb, &data, a);
+        if title_rows.is_none() && heading_row && a.r2 > a.r1 && g.rowh[a.r1 as usize] <= total_h * 0.25 {
+            title_rows = Some((a.r1, a.r1));
+        }
+        if title_cols.is_none() && key_col && drawings.is_empty() && a.c2 > a.c1 && g.colw[a.c1 as usize] <= 150.0 {
+            title_cols = Some((a.c1, a.c1));
+        }
+    }
+    let title_h = title_rows.map(|t| (g.rowy[t.1 as usize + 1] - g.rowy[t.0 as usize]) as f32).unwrap_or(0.0);
+    let title_w = title_cols.map(|t| (g.colx[t.1 as usize + 1] - g.colx[t.0 as usize]) as f32).unwrap_or(0.0);
+
+    let mut sizing: Option<layout::Sizing> = None;
+    if auto {
+        let base = base_font_size(wb, &data, &drawings, &areas[0]);
+        let sz = layout::choose(opts.sheet_layout, total_w, total_h, base, opts.sheet_min_font, (title_h, title_w), opts.max_page_side);
+        (g.page_w, g.page_h, g.m, g.scale, g.header_footer) = (sz.page_w, sz.page_h, sz.margins, sz.scale, sz.header_footer);
+        if !sz.split {
+            g.h_center = true;
+            g.v_center = false;
+        }
+        sizing = Some(sz);
+    }
+    let (avail_w0, avail_h0) = (g.page_w - g.m[0] - g.m[1], g.page_h - g.m[2] - g.m[3]);
     let mut scale = 1.0f32;
-    if ps.fit_to_page {
+    if let Some(sz) = sizing {
+        scale = sz.scale;
+    } else if ps.fit_to_page {
         if ps.fit_w > 0 {
             scale = scale.min(avail_w0 * ps.fit_w as f32 / total_w);
         }
@@ -380,18 +433,29 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
     let avail_w = avail_w0 / scale;
     let avail_h = avail_h0 / scale;
 
-    let title_rows = info.title_rows.filter(|t| t.0 <= max_r).map(|t| (t.0, t.1.min(max_r)));
-    let title_cols = info.title_cols.filter(|t| t.0 <= max_c).map(|t| (t.0, t.1.min(max_c)));
-    let title_h = title_rows.map(|t| (g.rowy[t.1 as usize + 1] - g.rowy[t.0 as usize]) as f32).unwrap_or(0.0);
-    let title_w = title_cols.map(|t| (g.colx[t.1 as usize + 1] - g.colx[t.0 as usize]) as f32).unwrap_or(0.0);
+    // Costs of ending a page after each row / column (automatic split layouts only).
+    let costs = match sizing {
+        Some(sz) if sz.split => Some(break_costs(wb, &data, &drawings, &g, &merge_of, &areas[0], (avail_w, avail_h))),
+        _ => None,
+    };
+    let over_then_down = sizing.map(|s| s.over_then_down).unwrap_or(ps.over_then_down);
 
     let mut pages: Vec<PageDef> = Vec::new();
     for a in &areas {
         if area_w(a) <= 0.0 || area_h(a) <= 0.0 {
             continue;
         }
-        let cs = slices(a.c1, a.c2, &g.colw, avail_w, title_cols, title_w, &data.col_breaks);
-        let rs = slices(a.r1, a.r2, &g.rowh, avail_h, title_rows, title_h, &data.row_breaks);
+        let (cs, rs) = match (&sizing, &costs) {
+            (Some(sz), _) if !sz.split => (vec![(a.c1, a.c2)], vec![(a.r1, a.r2)]),
+            (_, Some((rc, cc))) => (
+                layout::smart_slices(a.c1, a.c2, &g.colw, avail_w, title_cols, title_w, &data.col_breaks, cc),
+                layout::smart_slices(a.r1, a.r2, &g.rowh, avail_h, title_rows, title_h, &data.row_breaks, rc),
+            ),
+            _ => (
+                slices(a.c1, a.c2, &g.colw, avail_w, title_cols, title_w, &data.col_breaks),
+                slices(a.r1, a.r2, &g.rowh, avail_h, title_rows, title_h, &data.row_breaks),
+            ),
+        };
         // Find the non-empty (row slice, column slice) pairs in one pass over the cells, so huge
         // sparse sheets do not have to test every page of the grid.
         let slice_of = |sl: &[(u32, u32)], n: u32| -> usize { sl.partition_point(|s| s.1 < n) };
@@ -414,15 +478,21 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
                 used.insert((ri, slice_of(&cs, cell.col)));
             }
         }
-        for (_, r) in &drawings {
+        // Automatic layouts: a drawing makes a page worth keeping only when a real part of it is
+        // there (not a backdrop, not just an edge sticking in from the neighbouring page).
+        let enough = |o: f64, size: f64| !auto || o >= (size * 0.25).min(12.0);
+        for (d, r) in &drawings {
+            if auto && is_backdrop(d, r, (avail_w, avail_h)) {
+                continue;
+            }
             for (ri, rsl) in rs.iter().enumerate() {
                 let (y1, y2) = (g.rowy[rsl.0 as usize], g.rowy[rsl.1 as usize + 1]);
-                if !(r[1] < y2 && r[1] + r[3] > y1) {
+                if !(r[1] < y2 && r[1] + r[3] > y1) || !enough((r[1] + r[3]).min(y2) - r[1].max(y1), r[3]) {
                     continue;
                 }
                 for (ci, csl) in cs.iter().enumerate() {
                     let (x1, x2) = (g.colx[csl.0 as usize], g.colx[csl.1 as usize + 1]);
-                    if r[0] < x2 && r[0] + r[2] > x1 {
+                    if r[0] < x2 && r[0] + r[2] > x1 && enough((r[0] + r[2]).min(x2) - r[0].max(x1), r[2]) {
                         used.insert((ri, ci));
                     }
                 }
@@ -435,7 +505,7 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
                 g.colx[c.1 as usize + 1] - g.colx[c.0 as usize] > 0.0 && g.rowy[r.1 as usize + 1] - g.rowy[r.0 as usize] > 0.0
             })
             .collect();
-        if ps.over_then_down {
+        if over_then_down {
             keys.sort_unstable();
         } else {
             keys.sort_unstable_by_key(|(r, c)| (*c, *r));
@@ -449,6 +519,293 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
     }
     let gridlines = opts.sheet_gridlines.unwrap_or(ps.gridlines);
     Some(Plan { si, data: data.clone(), g, pages, title_rows, title_cols, merge_of, drawings, gridlines })
+}
+
+/// Whether a drawing shows text (a shape with text, or any picture / chart).
+fn drawing_has_text(d: &Drawing) -> bool {
+    match &d.content {
+        Content::Shapes(cmds, _, _) => cmds.iter().any(|c| matches!(c, Cmd::TextBox(tb) if tb.paragraphs.iter().any(|p| p.spans.iter().any(|s| !s.text.trim().is_empty())))),
+        _ => true,
+    }
+}
+
+/// A plain shape without text larger than the page (a swimlane or band background), or a line:
+/// on its own it does not make a page worth printing in the automatic layouts.
+fn is_backdrop(d: &Drawing, r: &[f64; 4], avail: (f32, f32)) -> bool {
+    matches!(d.content, Content::Shapes(..)) && (d.line || ((r[2] > avail.0 as f64 || r[3] > avail.1 as f64) && !drawing_has_text(d)))
+}
+
+/// `(first row is a heading, first column is an index column)` for a table in `a`: the heading
+/// row is mostly bold or filled; the index column has a value on at least 80 % of the rows.
+fn table_titles(wb: &Wb, data: &SheetData, a: &Rect) -> (bool, bool) {
+    let lo = data.row_lower_bound(a.r1);
+    let (mut rows, mut keyed) = (0u32, 0u32);
+    let mut heading = false;
+    for row in data.rows[lo..].iter().take(5000) {
+        if row.r > a.r2 {
+            break;
+        }
+        let cells = data.row_cells(row);
+        let in_area = cells.iter().filter(|c| c.has_value() && c.col >= a.c1 && c.col <= a.c2);
+        if row.r == a.r1 {
+            let (mut n, mut strong) = (0, 0);
+            for c in in_area {
+                let st = wb.styles.get(c.style);
+                n += 1;
+                if st.font.bold || st.fill.is_some() {
+                    strong += 1;
+                }
+            }
+            heading = n >= 2 && strong * 2 >= n;
+            continue;
+        }
+        if in_area.count() == 0 {
+            continue;
+        }
+        rows += 1;
+        if cells.iter().any(|c| c.col == a.c1 && c.has_value()) {
+            keyed += 1;
+        }
+    }
+    (heading, rows >= 3 && keyed * 5 >= rows * 4)
+}
+
+/// Index of the column (or row) whose span contains coordinate `v` in a prefix-sum table.
+fn index_at(pos: &[f64], v: f64, max: u32) -> u32 {
+    (pos.partition_point(|p| *p <= v) as u32).saturating_sub(1).clamp(1, max.max(1))
+}
+
+/// Bounding range of what is actually drawn: cells with a value or a visible style, plus drawings.
+fn content_rect(data: &SheetData, drawings: &[(Drawing, [f64; 4])], g: &Geom, max_r: u32, max_c: u32) -> Rect {
+    let mut r = data.used.map(|u| Rect { r1: u.r1.max(1), c1: u.c1.max(1), r2: u.r2.min(max_r), c2: u.c2.min(max_c) });
+    for (_, d) in drawings {
+        let dr = Rect {
+            r1: index_at(&g.rowy, d[1], max_r),
+            c1: index_at(&g.colx, d[0], max_c),
+            r2: index_at(&g.rowy, (d[1] + d[3] - 0.01).max(d[1]), max_r),
+            c2: index_at(&g.colx, (d[0] + d[2] - 0.01).max(d[0]), max_c),
+        };
+        r = Some(match r {
+            None => dr,
+            Some(a) => Rect { r1: a.r1.min(dr.r1), c1: a.c1.min(dr.c1), r2: a.r2.max(dr.r2), c2: a.c2.max(dr.c2) },
+        });
+    }
+    let r = r.unwrap_or(Rect { r1: 1, c1: 1, r2: max_r, c2: max_c });
+    Rect { r1: r.r1.min(r.r2), c1: r.c1.min(r.c2), r2: r.r2, c2: r.c2 }
+}
+
+/// Typical text size of a sheet (points): the median over cells with a value and text in shapes.
+fn base_font_size(wb: &Wb, data: &SheetData, drawings: &[(Drawing, [f64; 4])], area: &Rect) -> f32 {
+    let mut sizes: Vec<f32> = Vec::new();
+    let lo = data.row_lower_bound(area.r1);
+    'rows: for row in &data.rows[lo..] {
+        if row.r > area.r2 {
+            break;
+        }
+        if row.hidden {
+            continue;
+        }
+        for cell in data.row_cells(row) {
+            if cell.has_value() && cell.col >= area.c1 && cell.col <= area.c2 {
+                sizes.push(wb.styles.get(cell.style).font.size);
+                if sizes.len() >= 50_000 {
+                    break 'rows;
+                }
+            }
+        }
+    }
+    fn shape_text(cmds: &[Cmd], out: &mut Vec<f32>) {
+        for c in cmds {
+            if let Cmd::TextBox(tb) = c {
+                for p in &tb.paragraphs {
+                    for sp in &p.spans {
+                        if !sp.text.trim().is_empty() {
+                            out.push(sp.font.size);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (d, _) in drawings {
+        if let Content::Shapes(cmds, _, _) = &d.content {
+            shape_text(cmds, &mut sizes);
+        }
+    }
+    if sizes.is_empty() {
+        return wb.styles.default_font.size;
+    }
+    let mid = sizes.len() / 2;
+    *sizes.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1
+}
+
+/// Cost of ending a page after each row and after each column of `area` (index = row / column).
+/// Free: blank rows / columns, the line before a heading, the edges of large shapes and long lines.
+/// Costly: inside a table, splitting a heading from its rows, spilled text; very costly: through a
+/// merged cell or a shape that would fit on one page.
+fn break_costs(wb: &Wb, data: &SheetData, drawings: &[(Drawing, [f64; 4])], g: &Geom, merge_of: &FxHashMap<(u32, u32), u32>, area: &Rect, avail: (f32, f32)) -> (Vec<f32>, Vec<f32>) {
+    let (nr, nc) = (g.rowh.len(), g.colw.len());
+    let mut rc = vec![0.0f32; nr + 1];
+    let mut cc = vec![0.0f32; nc + 1];
+    let styles = &wb.styles;
+    // Per-row facts.
+    let mut filled = vec![false; nr + 1];
+    let mut heading = vec![false; nr + 1];
+    let mut top_border = vec![false; nr + 1];
+    let mut bottom_border = vec![false; nr + 1];
+    let mut col_joined = vec![false; nc + 1];
+    let lo = data.row_lower_bound(area.r1);
+    for row in &data.rows[lo..] {
+        if row.r > area.r2 {
+            break;
+        }
+        let r = row.r as usize;
+        let cells = data.row_cells(row);
+        let (mut values, mut strong) = (0u32, 0u32);
+        let mut prev: Option<u32> = None;
+        for (k, cell) in cells.iter().enumerate() {
+            if cell.col < area.c1 || cell.col > area.c2 {
+                continue;
+            }
+            let st = styles.get(cell.style);
+            let visible = cell.has_value() || st.visible;
+            if !visible {
+                continue;
+            }
+            filled[r] = true;
+            top_border[r] |= st.border.top.is_some();
+            bottom_border[r] |= st.border.bottom.is_some();
+            if let Some(p) = prev {
+                if p + 1 == cell.col {
+                    col_joined[p as usize] = true;
+                }
+            }
+            prev = Some(cell.col);
+            if cell.has_value() {
+                values += 1;
+                if st.font.bold || st.fill.is_some() {
+                    strong += 1;
+                }
+                // Text spilling into empty neighbours: do not cut through it.
+                let text = match &cell.val {
+                    Val::Sst(i) => Some(wb.sst.get(*i)),
+                    Val::Text(t) => Some(&**t),
+                    _ => None,
+                };
+                if let (Some(t), false) = (text, st.wrap || st.shrink) {
+                    let est: f32 = t.chars().take(400).map(|ch| if ch.is_ascii() { 0.55 } else { 1.0 }).sum::<f32>() * st.font.size;
+                    let mut c = cell.col;
+                    let mut covered = g.colw.get(c as usize).copied().unwrap_or(0.0);
+                    let next_col = cells.get(k + 1).map(|n| n.col).unwrap_or(u32::MAX);
+                    while covered < est && c + 1 < next_col && (c as usize + 1) < nc {
+                        cc[c as usize] += 20.0;
+                        c += 1;
+                        covered += g.colw[c as usize];
+                    }
+                }
+            }
+        }
+        heading[r] = values > 0 && strong * 2 >= values;
+    }
+    for r in area.r1..area.r2 {
+        let (a, b) = (r as usize, r as usize + 1);
+        let mut c = 0.0;
+        if filled[a] && filled[b] {
+            c = if bottom_border[a] || top_border[b] { 10.0 } else { 6.0 };
+            if heading[b] && !heading[a] {
+                c = 1.0;
+            }
+            if heading[a] && !heading[b] {
+                c += 10.0;
+            }
+        }
+        rc[a] += c;
+    }
+    for c in area.c1..area.c2 {
+        if col_joined[c as usize] {
+            cc[c as usize] += 6.0;
+        }
+    }
+    // Merged cells.
+    let mut seen = rustc_hash::FxHashSet::default();
+    for idx in merge_of.values() {
+        if !seen.insert(*idx) {
+            continue;
+        }
+        let m = &data.merges[*idx as usize];
+        for r in m.r1..m.r2.min(nr as u32 - 1) {
+            rc[r as usize] += 100.0;
+        }
+        for c in m.c1..m.c2.min(nc as u32 - 1) {
+            cc[c as usize] += 100.0;
+        }
+    }
+    // Drawings: do not cut through one that fits on a page; cut along the edges of large ones.
+    let (aw, ah) = (avail.0 as f64, avail.1 as f64);
+    let cw = (g.colx[area.c2 as usize + 1] - g.colx[area.c1 as usize]).max(1.0);
+    let ch = (g.rowy[area.r2 as usize + 1] - g.rowy[area.r1 as usize]).max(1.0);
+    let nearest = |pos: &[f64], v: f64, lo: u32, hi: u32| -> u32 {
+        // Boundary after entry i sits at pos[i + 1].
+        let i = (pos.partition_point(|p| *p < v) as u32).clamp(lo + 1, hi + 1);
+        let below = i - 1;
+        if i <= hi && (pos[i as usize + 1] - v).abs() < (pos[i as usize] - v).abs() {
+            i
+        } else {
+            below
+        }
+    };
+    for (d, r) in drawings {
+        let line = d.line || r[2] < 2.5 || r[3] < 2.5;
+        let text = drawing_has_text(d);
+        // Cutting a picture, chart or labelled shape is bad; cutting a line or a plain background is not.
+        let crossing = if line {
+            4.0
+        } else if text {
+            40.0
+        } else {
+            8.0
+        };
+        // The deeper the cut, the worse: slicing a sliver off an edge costs little, except for
+        // shapes with text (their outline and text would be clipped).
+        let depth_cost = |v: f64, lo: f64, size: f64| -> f32 {
+            let d = (v - lo).min(lo + size - v).max(0.0);
+            let frac = (2.0 * d / size.max(1.0)).min(1.0) as f32;
+            crossing * if text { frac.max(0.5) } else { frac }
+        };
+        if r[3] <= ah {
+            for i in area.r1..area.r2 {
+                let y = g.rowy[i as usize + 1];
+                if y > r[1] + 1.0 && y < r[1] + r[3] - 1.0 {
+                    rc[i as usize] += depth_cost(y, r[1], r[3]);
+                }
+            }
+        }
+        if r[2] <= aw {
+            for i in area.c1..area.c2 {
+                let x = g.colx[i as usize + 1];
+                if x > r[0] + 1.0 && x < r[0] + r[2] - 1.0 {
+                    cc[i as usize] += depth_cost(x, r[0], r[2]);
+                }
+            }
+        }
+        if r[2] >= cw * 0.5 {
+            for y in [r[1], r[1] + r[3]] {
+                let i = nearest(&g.rowy, y, area.r1, area.r2);
+                if i >= area.r1 && i < area.r2 {
+                    rc[i as usize] -= 2.0;
+                }
+            }
+        }
+        if r[3] >= ch * 0.5 {
+            for x in [r[0], r[0] + r[2]] {
+                let i = nearest(&g.colx, x, area.c1, area.c2);
+                if i >= area.c1 && i < area.c2 {
+                    cc[i as usize] -= 2.0;
+                }
+            }
+        }
+    }
+    (rc, cc)
 }
 
 /// One direction (columns or rows) of the grid drawn on a page: optional repeated titles
@@ -831,8 +1188,8 @@ fn render_page(wb: &Wb, plan: &Plan, pd: &PageDef, ctx: &mut FontCtx, page_no: u
     let avail_h = g.page_h - g.m[2] - g.m[3];
     let ps = &data.page;
     let free_w = (avail_w - ax.total * g.scale).max(0.0);
-    let ox = g.m[0] + if ps.h_center { free_w * 0.5 } else if ax.rtl { free_w } else { 0.0 };
-    let oy = g.m[2] + if ps.v_center { ((avail_h - ay.total * g.scale) * 0.5).max(0.0) } else { 0.0 };
+    let ox = g.m[0] + if g.h_center { free_w * 0.5 } else if ax.rtl { free_w } else { 0.0 };
+    let oy = g.m[2] + if g.v_center { ((avail_h - ay.total * g.scale) * 0.5).max(0.0) } else { 0.0 };
     cmds.push(Cmd::PushTransform([g.scale, 0.0, 0.0, g.scale, ox, oy]));
     cmds.push(Cmd::PushClip { x: -1.0, y: -1.0, w: ax.total.min(avail_w / g.scale + 0.5) + 2.0, h: ay.total.min(avail_h / g.scale + 0.5) + 2.0 });
 
@@ -1206,7 +1563,7 @@ fn render_page(wb: &Wb, plan: &Plan, pd: &PageDef, ctx: &mut FontCtx, page_no: u
     cmds.push(Cmd::Pop);
 
     // ---- header / footer (not scaled)
-    if !ps.header.is_empty() || !ps.footer.is_empty() {
+    if g.header_footer && (!ps.header.is_empty() || !ps.footer.is_empty()) {
         let hc = HeaderCtx { page: page_no, pages: total_pages, sheet: &wb.sheets[si as usize].name, date: &now.0, time: &now.1 };
         let font = FontSpec { color: Color::BLACK, bold: false, italic: false, underline: false, strike: false, ..styles.default_font };
         let band = |cmds: &mut Vec<Cmd>, src: &str, y: f32, h: f32, valign: VAlign| {

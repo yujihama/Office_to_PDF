@@ -346,6 +346,39 @@ class OfficeLiteTestSuite(unittest.TestCase):
         self.assertGreater(normal, 1, "30 default-width columns do not fit on one A4 page")
         self.assertEqual(fitted, 1)
 
+    def test_sheet_layouts(self) -> None:
+        # A bold header and 12 sections of 25 rows separated by blank rows.
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append([f"Head{c}" for c in range(6)])
+        for cell in ws[1]:
+            cell.font = openpyxl.styles.Font(bold=True)
+        r = 2
+        for block in range(12):
+            for i in range(25):
+                for c in range(6):
+                    ws.cell(row=r, column=c + 1, value=f"S{block + 1}-{i}-{c}")
+                r += 1
+            r += 1
+        buf = BytesIO()
+        wb.save(buf)
+        raw = buf.getvalue()
+        pages = lambda layout: PdfReader(BytesIO(convert_bytes(raw, options=ConversionOptions(sheet_layout=layout)))).pages
+        auto = pages("auto")
+        self.assertGreater(len(auto), 1, "too long for one readable page")
+        for page in auto:
+            text = page.extract_text()
+            self.assertIn("Head0", text, "the header row is repeated on every page")
+            # Pages end at the blank rows between sections, never inside one.
+            last = [ln for ln in text.splitlines() if ln.strip()][-1]
+            self.assertIn("-24-", last, f"page ends inside a section: {last!r}")
+        self.assertEqual(len(pages("one-page")), 1)
+        content = pages("content")
+        self.assertEqual(len(content), 1)
+        self.assertGreater(float(content[0].mediabox.height), 841.89, "content page is taller than A4")
+        with self.assertRaises(ValueError):
+            ConversionOptions(sheet_layout="nope")
+
     def test_font_listing(self) -> None:
         fams = available_font_families()
         self.assertIsInstance(fams, list)

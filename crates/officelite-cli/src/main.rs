@@ -27,6 +27,11 @@ OPTIONS:
         --compress <0-9>  PDF compression level; lower = less CPU, bigger files (default 3)
         --gridlines <on|off>  Force spreadsheet gridlines on/off (default: as set in the sheet)
         --fit-width       Shrink wide spreadsheets to one page width
+        --sheet-layout <print|auto|one-page|content>
+                          Spreadsheet page layout (default: print = the workbook's print settings).
+                          auto: one page while readable, else readable pages split at natural
+                          boundaries; one-page: always one page; content: one page as large as the sheet
+        --min-font <pt>   auto layout: smallest typical text size after shrinking (default 7)
         --max-pages <N>   Stop after N pages per document
         --lang <TAG>      Glyph style for Chinese characters: ja, zh-CN, zh-TW, ko (default: detect)
         --font-dir <DIR>  Additional font directory (repeatable; also OFFICELITE_FONT_DIRS)
@@ -200,6 +205,26 @@ fn run() -> i32 {
             "--compress" => opts.compress_level = val!("--compress").parse().unwrap_or(3).min(9),
             "--gridlines" => opts.sheet_gridlines = Some(matches!(val!("--gridlines").as_str(), "on" | "1" | "true" | "yes")),
             "--fit-width" => opts.sheet_fit_width = true,
+            "--sheet-layout" => {
+                let v = val!("--sheet-layout");
+                opts.sheet_layout = match officelite_core::SheetLayout::parse(&v) {
+                    Some(l) => l,
+                    None => {
+                        eprintln!("error: unknown --sheet-layout '{}': use print, auto, one-page or content", v);
+                        return 2;
+                    }
+                }
+            }
+            "--min-font" => {
+                let v = val!("--min-font");
+                opts.sheet_min_font = match v.parse::<f32>() {
+                    Ok(f) if (1.0..=72.0).contains(&f) => f,
+                    _ => {
+                        eprintln!("error: --min-font must be a size in points between 1 and 72, got '{}'", v);
+                        return 2;
+                    }
+                }
+            }
             "--max-pages" => opts.max_pages = val!("--max-pages").parse().unwrap_or(0),
             "--lang" => opts.language = Some(val!("--lang")),
             "--font-dir" => font_dirs.push(PathBuf::from(val!("--font-dir"))),

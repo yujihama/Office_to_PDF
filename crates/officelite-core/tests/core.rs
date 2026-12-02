@@ -597,3 +597,80 @@ fn worksheet_shapes_and_connectors_are_drawn() {
     assert!(blue > 100, "connector missing: {blue} blue pixels");
     assert!(green > 3000, "grouped ellipse missing: {green} green pixels");
 }
+
+// ---------------------------------------------------------------- automatic sheet layout
+
+/// A one-sheet workbook: a bold header row, then `rows` data rows of `cols` columns, with a blank
+/// row after every `block` rows.
+fn table_xlsx(rows: u32, cols: u32, block: u32) -> Vec<u8> {
+    let ct = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>"#;
+    let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+    let wb = br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="T" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let wb_rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
+    let styles = br#"<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellXfs count="2"><xf fontId="0" fillId="0" borderId="0"/><xf fontId="1" fillId="0" borderId="0" applyFont="1"/></cellXfs></styleSheet>"#;
+    let col = |c: u32| -> String { ((b'A' + c as u8) as char).to_string() };
+    let mut sheet = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">"#);
+    for c in 0..cols {
+        sheet.push_str(&format!(r#"<c r="{}1" t="inlineStr" s="1"><is><t>Head{}</t></is></c>"#, col(c), c));
+    }
+    sheet.push_str("</row>");
+    let mut r = 2;
+    for i in 0..rows {
+        if block > 0 && i > 0 && i % block == 0 {
+            r += 1; // blank row between blocks
+        }
+        sheet.push_str(&format!(r#"<row r="{}">"#, r));
+        for c in 0..cols {
+            sheet.push_str(&format!(r#"<c r="{}{}"><v>{}</v></c>"#, col(c), r, i * 10 + c));
+        }
+        sheet.push_str("</row>");
+        r += 1;
+    }
+    sheet.push_str("</sheetData></worksheet>");
+    make_zip(&[
+        ("[Content_Types].xml", ct, 8),
+        ("_rels/.rels", rels, 8),
+        ("xl/workbook.xml", wb, 8),
+        ("xl/_rels/workbook.xml.rels", wb_rels, 8),
+        ("xl/styles.xml", styles, 8),
+        ("xl/worksheets/sheet1.xml", sheet.as_bytes(), 8),
+    ])
+}
+
+/// Page sizes (points) of a converted workbook, read from the PDF's MediaBox entries.
+fn page_sizes(data: &[u8], layout: officelite_core::SheetLayout) -> Vec<(f32, f32)> {
+    let opts = officelite_core::Options { sheet_layout: layout, compress_level: 0, ..Default::default() };
+    let (pdf, _) = officelite_core::Converter::new(opts).convert_to_vec(data, Some("t.xlsx")).expect("converts");
+    let text = String::from_utf8_lossy(&pdf);
+    text.match_indices("/MediaBox [0 0 ")
+        .map(|(i, m)| {
+            let rest = &text[i + m.len()..];
+            let mut it = rest.split(|c: char| c == ' ' || c == ']').filter(|s| !s.is_empty());
+            (it.next().unwrap().parse().unwrap(), it.next().unwrap().parse().unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn automatic_sheet_layouts() {
+    if ctx().is_none() {
+        return;
+    }
+    use officelite_core::SheetLayout;
+    // 12 columns x 30 rows: wider than A4 portrait at 100 %; the automatic layout keeps one page.
+    let small = table_xlsx(30, 12, 0);
+    assert!(page_sizes(&small, SheetLayout::Print).len() >= 2, "print settings split it by columns");
+    let auto = page_sizes(&small, SheetLayout::Auto);
+    assert_eq!(auto.len(), 1, "fits one readable page: {:?}", auto);
+    assert!(auto[0].0 > auto[0].1, "landscape suits a wide table");
+    // Content layout: the page is as large as the table plus small margins.
+    let content = page_sizes(&small, SheetLayout::Content);
+    assert_eq!(content.len(), 1);
+    assert!(content[0].0 < 900.0 && content[0].1 < 600.0, "{:?}", content);
+    // 400 rows: one page would be unreadable, so readable A4 pages are used instead.
+    let long = table_xlsx(400, 6, 25);
+    let pages = page_sizes(&long, SheetLayout::Auto);
+    assert!(pages.len() >= 5, "{:?}", pages.len());
+    assert!(pages.iter().all(|p| (p.0 - 595.28).abs() < 0.5 && (p.1 - 841.89).abs() < 0.5), "A4 portrait throughout");
+    assert_eq!(page_sizes(&long, SheetLayout::OnePage).len(), 1);
+}

@@ -122,6 +122,8 @@ cargo build --release
 | `--compress 0-9` | PDF の圧縮の強さ。小さいほど CPU を使わず、ファイルは大きくなります（既定 3） |
 | `--gridlines on/off` | Excel の枠線（目盛線）を強制的に出す／消す（既定：ブックの印刷設定どおり） |
 | `--fit-width` | 横に長い表を 1 ページの幅に縮めて収める |
+| `--sheet-layout print/auto/one-page/content` | Excel のページの割り付け方（既定 print。下の「Excel のページ割り」を参照） |
+| `--min-font PT` | `auto` のとき、縮小しても文字がこの大きさ（ポイント）を下回らないようにする（既定 7） |
 | `--max-pages N` | 先頭 N ページだけ変換（プレビュー用途） |
 | `--font-dir DIR` | フォントを探すフォルダを追加 |
 | `--lang ja/zh-CN/zh-TW/ko` | 漢字の字形を指定（既定：文書から自動判定） |
@@ -129,6 +131,31 @@ cargo build --release
 | `--dpi N` | 画像の解像度（既定 150。72 で「1 ポイント = 1 ピクセル」） |
 | `--quality 1-100` | JPEG の画質（既定 90） |
 | `--list-fonts` | 利用できるフォントの一覧を表示 |
+
+### Excel のページ割り（`--sheet-layout`）
+
+Excel は「印刷するとどうなるか」がブックの印刷設定しだいで、設定されていない表やフロー図は細切れになりがちです。
+AI に読ませる・画面に表示するといった用途向けに、割り付け方を選べます。
+
+| 指定 | 動き | 向いている用途 |
+| :-- | :-- | :-- |
+| `print`（既定） | ブックの印刷設定どおり（Excel で印刷したときと同じ） | 紙に印刷する、既存の結果と合わせる |
+| `auto` | 文字が読める大きさ（既定 7pt 以上）を保てるなら 1 枚に収める。無理なら区切りのよい所で分割する | AI への入力、画面での閲覧 |
+| `one-page` | 文字が小さくなっても必ず 1 シート 1 枚に収める | 全体像のサムネイル |
+| `content` | 縮小せず、中身の大きさそのままのページにする（とても大きいときだけ分割） | 大きなフロー図を拡大して見る、画像化 |
+
+`auto` の分割の仕方：
+
+- 用紙は A4 を優先し、A4 だと縦横どちらにも割らなければならないときだけ A3 を使います。向きも自動で選びます。
+- 列が用紙の幅に収まるなら行だけで分割し、横方向に割れないようにします。
+- 切れ目は「空白の行」「見出しの直前」「表の終わり」を優先し、結合セルや図形の真ん中、文章の途中はなるべく避けます。
+- 見出しの行（印刷タイトル、ウィンドウ枠の固定、なければ先頭の見出し行）を各ページに繰り返します。
+- 背景の帯のような図形だけが載ったページは出力しません。
+
+```bash
+./target/release/officelite-pdf flow.xlsx -o flow.pdf --sheet-layout auto
+./target/release/officelite-pdf flow.xlsx -o out/flow -f png --sheet-layout content
+```
 
 ### 画像（PNG / JPEG）で出力する
 
@@ -194,6 +221,9 @@ with ConverterPool() as pool:
 # 設定を変える
 opts = ConversionOptions(compress_level=1, sheet_fit_width=True, max_pages=3)
 pdf_bytes = convert_bytes(data, options=opts)
+
+# Excel を AI・画面向けに割り付ける（"print" / "auto" / "one-page" / "content"）
+opts = ConversionOptions(sheet_layout="auto", sheet_min_font=7.0)
 ```
 
 v0.1 の API（`convert` / `convert_bytes` / `convert_batch` / `ConverterPool` / `AsyncConverterPool` / `OfficeConverter` / `ConversionOptions`）はそのまま使えます。
@@ -298,6 +328,7 @@ Noto / IPA / Liberation / Carlito など、主要な無償フォントは埋め�
 - 数式：計算結果が保存されていないブック（プログラムで作ったブック）は本ツールが計算（SUM、IF、VLOOKUP、ROUND、文字列関数、日付関数など約 50 種）
 - 文字のはみ出し表示（隣が空のとき）、数値が収まらないときの「###」表示、画像、グラフ、右から左のシート
 - シート上の図形（フロー図・テキストボックス・矢印やカギ線のコネクタ・グループ）。PowerPoint と同じ図形描画を使います
+- ページの割り付け方の切り替え（印刷設定どおり／自動／必ず 1 枚／中身の大きさ）。自動では読める文字の大きさを保ちながら、区切りのよい所で分割します
 
 制限：条件付き書式、データバー、スパークライン、コメントは表示しません
 

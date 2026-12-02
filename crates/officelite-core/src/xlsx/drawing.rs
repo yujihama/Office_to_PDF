@@ -41,6 +41,8 @@ pub(crate) enum Content {
 pub(crate) struct Drawing {
     pub anchor: Anchor,
     pub content: Content,
+    /// A connector or line (cheap to cut across when a page break is chosen).
+    pub line: bool,
 }
 
 fn marker(n: Option<Node>) -> Option<Marker> {
@@ -104,7 +106,7 @@ pub(crate) fn load_drawings(wb: &Wb, si: u32, rid: &str, font: FontSpec, images:
             });
             let (cmds, (w, h)) = host.render(holder, &rels, ctx);
             if !cmds.is_empty() {
-                out.push(Drawing { anchor, content: Content::Shapes(cmds, w, h) });
+                out.push(Drawing { anchor, content: Content::Shapes(cmds, w, h), line: local(item) == "cxnSp" });
             }
             continue;
         }
@@ -125,13 +127,13 @@ pub(crate) fn load_drawings(wb: &Wb, si: u32, rid: &str, font: FontSpec, images:
                 let v = |n: &str| (attr_f64(r, n).unwrap_or(0.0) / 100000.0) as f32;
                 [v("l"), v("t"), v("r"), v("b")]
             });
-            out.push(Drawing { anchor, content: Content::Image(img, crop) });
+            out.push(Drawing { anchor, content: Content::Image(img, crop), line: false });
         } else if let Some(gf) = (local(item) == "graphicFrame").then_some(item) {
             let Some(cid) = descendant(gf, "chart").and_then(|c| attr(c, "id")) else { continue };
             let Some(cpath) = rels.target(cid) else { continue };
             let Some(ctext) = zip.read_text(cpath) else { continue };
             if let Some(chart) = parse_chart(wb, si, &ctext, font) {
-                out.push(Drawing { anchor, content: Content::Chart(Box::new(chart)) });
+                out.push(Drawing { anchor, content: Content::Chart(Box::new(chart)), line: false });
             }
         }
     }

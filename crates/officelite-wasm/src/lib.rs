@@ -13,12 +13,22 @@ use std::sync::{Arc, Mutex};
 
 use officelite_core::fonts::FontSystem;
 use officelite_core::raster::{ImageFormat, ImageOptions};
-use officelite_core::{Converter, Options};
+use officelite_core::{SheetLayout, Converter, Options};
 
 static FONTS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static SYSTEM: Mutex<Option<Arc<FontSystem>>> = Mutex::new(None);
 static OUT: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static INFO: Mutex<String> = Mutex::new(String::new());
+/// Spreadsheet layout for the following conversions: (mode, smallest typical text size in points).
+static SHEET: Mutex<(u32, f32)> = Mutex::new((0, 7.0));
+
+/// Spreadsheet page layout for later `ol_convert` calls: 0 = print settings (default), 1 = auto
+/// (one readable page, else readable pages split at natural boundaries), 2 = always one page,
+/// 3 = one page as large as the content. `min_font` = smallest typical text size (points) for auto.
+#[no_mangle]
+pub extern "C" fn ol_set_sheet_layout(mode: u32, min_font: f32) {
+    *SHEET.lock().unwrap() = (mode.min(3), if min_font.is_finite() { min_font.clamp(1.0, 72.0) } else { 7.0 });
+}
 
 #[no_mangle]
 pub extern "C" fn ol_alloc(len: usize) -> *mut u8 {
@@ -88,7 +98,14 @@ pub unsafe extern "C" fn ol_convert(data: *const u8, data_len: usize, name: *con
         4 => Some("ko".to_string()),
         _ => None,
     };
-    let opts = Options { max_pages: max_pages as usize, language, ..Options::default() };
+    let (sheet_mode, min_font) = *SHEET.lock().unwrap();
+    let sheet_layout = match sheet_mode {
+        1 => SheetLayout::Auto,
+        2 => SheetLayout::OnePage,
+        3 => SheetLayout::Content,
+        _ => SheetLayout::Print,
+    };
+    let opts = Options { max_pages: max_pages as usize, language, sheet_layout, sheet_min_font: min_font, ..Options::default() };
     let conv = Converter::with_fonts(sys, opts);
     let mut out = OUT.lock().unwrap();
     out.clear();

@@ -64,6 +64,11 @@ class ConversionOptions:
     dpi              Image resolution (dots per inch), default 150.
     jpeg_quality     JPEG quality 1-100, default 90.
     image_threads    Threads that encode pages in parallel (0 = CPU cores).
+    sheet_layout     Spreadsheets: "print" (default, the workbook's print settings), "auto" (one
+                     page while readable, otherwise readable pages split at natural boundaries
+                     such as blank rows, table ends, headings and gaps between shapes),
+                     "one-page" (always one page) or "content" (one page as large as the sheet).
+    sheet_min_font   "auto": smallest typical text size in points after shrinking (default 7).
 
     `backend`, `max_image_px`, `custom_ttf_path` and `gc_threshold_rss_mb` exist for
     compatibility with version 0.1. `custom_ttf_path` is treated as an extra font file;
@@ -82,6 +87,8 @@ class ConversionOptions:
     dpi: float = 150.0
     jpeg_quality: int = 90
     image_threads: int = 0
+    sheet_layout: str = "print"
+    sheet_min_font: float = 7.0
     max_image_px: int = 0
     custom_ttf_path: Optional[str] = None
     gc_threshold_rss_mb: float = 0.0
@@ -89,6 +96,10 @@ class ConversionOptions:
     def __post_init__(self) -> None:
         if self.output_format.lower() not in ("pdf", "png", "jpg", "jpeg"):
             raise ValueError(f"unknown output_format {self.output_format!r} (use 'pdf', 'png' or 'jpeg')")
+        if self.sheet_layout.lower().replace("_", "-") not in ("print", "auto", "one-page", "content"):
+            raise ValueError(f"unknown sheet_layout {self.sheet_layout!r} (use 'print', 'auto', 'one-page' or 'content')")
+        if not 1.0 <= float(self.sheet_min_font) <= 72.0:
+            raise ValueError("sheet_min_font must be between 1 and 72 points")
 
     def _native_kwargs(self) -> dict:
         dirs = [str(d) for d in self.font_dirs]
@@ -101,6 +112,8 @@ class ConversionOptions:
             "max_pages": int(self.max_pages),
             "font_dirs": dirs,
             "language": self.language,
+            "sheet_layout": self.sheet_layout,
+            "min_font": float(self.sheet_min_font),
         }
 
     @property

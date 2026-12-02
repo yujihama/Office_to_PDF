@@ -6,6 +6,7 @@
 //! sheet by sheet; formulas are evaluated only when the file carries no cached result.
 
 mod drawing;
+mod layout;
 mod render;
 mod sheet;
 mod styles;

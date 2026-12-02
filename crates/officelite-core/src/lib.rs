@@ -134,11 +134,58 @@ pub struct Options {
     /// Language used to choose glyph styles for Chinese characters shared by Chinese, Japanese and
     /// Korean (BCP-47 tag such as `ja`, `zh-CN`, `zh-TW`, `ko`). `None` = detect from the document.
     pub language: Option<String>,
+    /// Spreadsheets: how sheets are laid out on pages (default: the workbook's print settings).
+    pub sheet_layout: SheetLayout,
+    /// Spreadsheets, automatic layout: smallest acceptable size (points) of the sheet's typical text
+    /// after shrinking. Default 7 pt (about 15 pixels at 150 dpi).
+    pub sheet_min_font: f32,
+    /// Largest page side in points for page sizes derived from content (`SheetLayout::Content`).
+    /// Default 14400 (200 inches, the PDF viewer limit); image output lowers it so no image side
+    /// exceeds about 16000 pixels.
+    pub max_page_side: f32,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { compress_level: 3, sheet_gridlines: None, sheet_fit_width: false, max_pages: 0, max_part_size: 1 << 30, language: None }
+        Options {
+            compress_level: 3,
+            sheet_gridlines: None,
+            sheet_fit_width: false,
+            max_pages: 0,
+            max_part_size: 1 << 30,
+            language: None,
+            sheet_layout: SheetLayout::Print,
+            sheet_min_font: 7.0,
+            max_page_side: 14400.0,
+        }
+    }
+}
+
+/// Page layout of spreadsheets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SheetLayout {
+    /// Follow the workbook's print settings (paper, scaling, print areas, page breaks).
+    #[default]
+    Print,
+    /// One page when the sheet stays readable at that size, otherwise readable pages split at
+    /// natural boundaries (blank rows, table ends, headings, gaps between shapes). Paper (A4, or A3
+    /// when needed) and orientation are chosen automatically.
+    Auto,
+    /// Always one page: the whole sheet shrunk onto A4 (best orientation).
+    OnePage,
+    /// One page exactly as large as the sheet's content, not shrunk (large PDF page / image).
+    Content,
+}
+
+impl SheetLayout {
+    pub fn parse(s: &str) -> Option<SheetLayout> {
+        match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "print" | "default" => Some(SheetLayout::Print),
+            "auto" => Some(SheetLayout::Auto),
+            "one-page" | "onepage" | "fit" => Some(SheetLayout::OnePage),
+            "content" | "full" => Some(SheetLayout::Content),
+            _ => None,
+        }
     }
 }
 
@@ -363,6 +410,13 @@ impl Converter {
     /// in order as soon as each one is rendered (index starts at 0). A document without content
     /// yields one blank page, as with PDF output.
     pub fn convert_to_images(&self, data: &[u8], name_hint: Option<&str>, img: &raster::ImageOptions, on_page: &mut dyn FnMut(usize, Vec<u8>) -> Result<(), Error>) -> Result<Stats, Error> {
+        // Pages sized from content must not turn into images too large to open (~16000 px a side).
+        let side = 16000.0 * 72.0 / img.dpi.max(1.0);
+        if side < self.options.max_page_side {
+            let mut options = self.options.clone();
+            options.max_page_side = side;
+            return Converter { fonts: self.fonts.clone(), options }.convert_to_images(data, name_hint, img, on_page);
+        }
         let threads = match img.threads {
             0 => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
             n => n,
