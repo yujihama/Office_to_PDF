@@ -153,7 +153,7 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
     let info = &wb.sheets[si as usize];
     let styles = &wb.styles;
     let raw_drawings = match &data.drawing_rid {
-        Some(rid) => load_drawings(wb, si, rid, FontSpec { size: 10.0, ..styles.default_font }, images),
+        Some(rid) => load_drawings(wb, si, rid, FontSpec { size: 10.0, ..styles.default_font }, images, ctx),
         None => Vec::new(),
     };
 
@@ -311,7 +311,9 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, images: &mut 
             }
             Anchor::Absolute(x, y, w, h) => [x as f64, y as f64, w as f64, h as f64],
         };
-        if rect[2] < 1.0 || rect[3] < 1.0 {
+        // Lines and connectors may be zero-width or zero-height; other content needs an area.
+        let is_shape = matches!(d.content, Content::Shapes(..));
+        if (!is_shape && (rect[2] < 1.0 || rect[3] < 1.0)) || (is_shape && rect[2] < 0.0 && rect[3] < 0.0) {
             continue;
         }
         while *g.colx.last().unwrap() < rect[0] + rect[2] - 0.5 && g.colw.len() <= crate::formula::MAX_COL as usize {
@@ -1168,7 +1170,9 @@ fn render_page(wb: &Wb, plan: &Plan, pd: &PageDef, ctx: &mut FontCtx, page_no: u
             let x = ax.phys((r[0] - sx) as f32 + lbx, r[2] as f32);
             let y = (r[1] - sy) as f32 + by;
             let (w, h) = (r[2] as f32, r[3] as f32);
-            if x >= bx + bw || x + w <= bx || y >= by + bhh || y + h <= by {
+            // Arrowheads and outlines may reach a little outside a shape's frame.
+            let pad = if matches!(d.content, Content::Shapes(..)) { 12.0 } else { 0.0 };
+            if x - pad >= bx + bw || x + w + pad <= bx || y - pad >= by + bhh || y + h + pad <= by {
                 continue;
             }
             let needs_clip = x < bx || y < by || x + w > bx + bw || y + h > by + bhh;
@@ -1181,6 +1185,15 @@ fn render_page(wb: &Wb, plan: &Plan, pd: &PageDef, ctx: &mut FontCtx, page_no: u
                     let mut c = (**ch).clone();
                     (c.x, c.y, c.w, c.h) = (x, y, w, h);
                     cmds.push(Cmd::Chart(Box::new(c)));
+                }
+                Content::Shapes(list, nw, nh) => {
+                    // Scale the natural frame onto the anchor (they normally agree); keep 1:1 on an
+                    // axis where either size is zero (straight connectors).
+                    let sx = if *nw > 0.01 && w > 0.01 { w / nw } else { 1.0 };
+                    let sy = if *nh > 0.01 && h > 0.01 { h / nh } else { 1.0 };
+                    cmds.push(Cmd::PushTransform([sx, 0.0, 0.0, sy, x, y]));
+                    cmds.extend(list.iter().cloned());
+                    cmds.push(Cmd::Pop);
                 }
             }
             if needs_clip {

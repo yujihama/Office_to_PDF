@@ -311,6 +311,70 @@ pub fn convert(zip: &Zip, ctx: &mut FontCtx, _opts: &Options, ctl: &ParseCtl, em
     Ok(())
 }
 
+/// Draws DrawingML shapes that live outside a presentation — worksheet drawings (flowcharts,
+/// text boxes, arrows, grouped shapes). Re-uses the slide shape renderer with an empty master.
+pub(crate) struct ShapeHost<'d> {
+    deck: Deck<'d>,
+    style: StyleCtx,
+    theme: &'d Theme,
+    ln_w: [f32; 3],
+    fmt: Option<N<'d>>,
+    images: ImageCache,
+}
+
+impl<'d> ShapeHost<'d> {
+    /// Line widths of the theme's line style list (`a:lnRef idx` 1..3).
+    pub(crate) fn theme_line_widths(theme_xml: &str) -> [f32; 3] {
+        style::theme_line_widths(theme_xml)
+    }
+
+    /// `fmt` = the theme's `a:fmtScheme` (for `a:fillRef` / `a:lnRef` styles), `ln_w` its line widths.
+    pub(crate) fn new(zip: &'d Zip<'d>, theme: &'d Theme, fmt: Option<N<'d>>, ln_w: [f32; 3], ctx: &mut FontCtx) -> ShapeHost<'d> {
+        // Spreadsheet shape text defaults to 11 pt in the theme's body fonts (PowerPoint uses 18 pt).
+        let mut xml = String::from(r#"<a:lstStyle xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#);
+        for i in 1..=9 {
+            xml.push_str(&format!(r#"<a:lvl{i}pPr><a:defRPr sz="1100"><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl{i}pPr>"#));
+        }
+        xml.push_str("</a:lstStyle>");
+        let doc = parse_xml(&xml);
+        let style = StyleCtx::build(None, None, doc.as_ref().map(|d| d.root_element()), theme, ClrMap::default(), ctx);
+        ShapeHost { deck: Deck { zip, masters: Vec::new(), layouts: Vec::new(), default_text: None, table_styles: None }, style, theme, ln_w, fmt, images: FxHashMap::default() }
+    }
+
+    /// Render the shapes directly inside `container` (a drawing anchor) at their natural size, with
+    /// the frame of the first shape at the origin. Returns the commands and that frame's size in points
+    /// (the caller scales it onto the anchor rectangle).
+    pub(crate) fn render(&mut self, container: N, rels: &Rels, ctx: &mut FontCtx) -> (Vec<Cmd>, (f32, f32)) {
+        let first = elements(container).find(|e| matches!(local(*e), "sp" | "cxnSp" | "grpSp" | "pic" | "graphicFrame"));
+        let frame = first.and_then(|f| match local(f) {
+            "grpSp" => child(f, "grpSpPr").and_then(|p| child(p, "xfrm")),
+            "graphicFrame" => child(f, "xfrm"),
+            _ => child(f, "spPr").and_then(|p| child(p, "xfrm")),
+        });
+        let k = 1.0 / 12700.0;
+        let x = style::Xfrm::read(frame).unwrap_or_default();
+        let xf = Xf { sx: k, sy: k, ox: -(x.x as f32) * k, oy: -(x.y as f32) * k };
+        let size = (x.cx as f32 * k, x.cy as f32 * k);
+        let mut cmds = Vec::new();
+        let mut r = Render {
+            deck: &self.deck,
+            style: &self.style,
+            map: &self.style.map,
+            theme: self.theme,
+            ln_w: self.ln_w,
+            fmt: self.fmt,
+            rels,
+            images: &mut self.images,
+            ctx,
+            cmds: &mut cmds,
+            slide_no: 0,
+            is_slide: true,
+        };
+        r.tree(container, xf, (false, false), None, 0);
+        (cmds, size)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

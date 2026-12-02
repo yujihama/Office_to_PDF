@@ -1,4 +1,4 @@
-//! Worksheet drawings: anchored pictures and charts.
+//! Worksheet drawings: anchored pictures, charts and shapes (flowcharts, text boxes, arrows).
 
 use std::sync::Arc;
 
@@ -8,9 +8,11 @@ use rustc_hash::FxHashMap;
 use super::Wb;
 use crate::formula::{self, Cells, Expr, Value};
 use crate::image::ImageSource;
-use crate::ir::{Chart, ChartDataLabel, ChartGrouping, ChartKind, ChartSeries, FontSpec, LabelPos};
+use crate::fonts::FontCtx;
+use crate::ir::{Cmd, Chart, ChartDataLabel, ChartGrouping, ChartKind, ChartSeries, FontSpec, LabelPos};
 use crate::numfmt::NumFormat;
 use crate::ooxml::{attr, attr_f64, child, children, descendant, elements, emu_to_pt, local, parse_xml, path, resolve_color_in, text_of, Rels};
+use crate::pptx::ShapeHost;
 
 /// Cell-relative position: zero-based column / row plus an offset in points.
 #[derive(Clone, Copy, Debug, Default)]
@@ -31,6 +33,9 @@ pub(crate) enum Anchor {
 pub(crate) enum Content {
     Image(Arc<ImageSource>, Option<[f32; 4]>),
     Chart(Box<Chart>),
+    /// Shapes drawn at their natural size `(w, h)` points with the frame's top-left at the origin;
+    /// placement scales them onto the anchor rectangle.
+    Shapes(Vec<Cmd>, f32, f32),
 }
 
 pub(crate) struct Drawing {
@@ -45,7 +50,7 @@ fn marker(n: Option<Node>) -> Option<Marker> {
 }
 
 /// Load the drawing part referenced by a worksheet. Unsupported objects are skipped silently.
-pub(crate) fn load_drawings(wb: &Wb, si: u32, rid: &str, font: FontSpec, images: &mut FxHashMap<String, Arc<ImageSource>>) -> Vec<Drawing> {
+pub(crate) fn load_drawings(wb: &Wb, si: u32, rid: &str, font: FontSpec, images: &mut FxHashMap<String, Arc<ImageSource>>, ctx: &mut FontCtx) -> Vec<Drawing> {
     let mut out = Vec::new();
     let zip = wb.zip();
     let sheet_path = wb.sheets[si as usize].path.clone();
@@ -54,6 +59,10 @@ pub(crate) fn load_drawings(wb: &Wb, si: u32, rid: &str, font: FontSpec, images:
     let Some(text) = zip.read_text(&dpath) else { return out };
     let Some(doc) = parse_xml(&text) else { return out };
     let rels = Rels::load(zip, &dpath);
+    // Theme style lists, only needed (and parsed) when the drawing holds shapes.
+    let theme_text = zip.read_text("xl/theme/theme1.xml");
+    let theme_doc = theme_text.as_deref().and_then(parse_xml);
+    let mut host: Option<ShapeHost> = None;
     for a in elements(doc.root_element()) {
         if out.len() >= 2000 {
             break;
@@ -77,7 +86,29 @@ pub(crate) fn load_drawings(wb: &Wb, si: u32, rid: &str, font: FontSpec, images:
             }
             _ => continue,
         };
-        if let Some(pic) = descendant(a, "pic") {
+        // What the anchor holds: the first drawable child (an `mc:AlternateContent` resolves to its
+        // fallback, which is plain DrawingML, or else its first choice).
+        let mut item = elements(a).find(|e| matches!(local(*e), "sp" | "cxnSp" | "grpSp" | "pic" | "graphicFrame" | "AlternateContent"));
+        let mut holder = a;
+        if let Some(ac) = item.filter(|e| local(*e) == "AlternateContent") {
+            let branch = child(ac, "Fallback").filter(|f| elements(*f).next().is_some()).or_else(|| child(ac, "Choice"));
+            holder = branch.unwrap_or(ac);
+            item = branch.and_then(|b| elements(b).find(|e| matches!(local(*e), "sp" | "cxnSp" | "grpSp" | "pic" | "graphicFrame")));
+        }
+        let Some(item) = item else { continue };
+        if matches!(local(item), "sp" | "cxnSp" | "grpSp") {
+            let host = host.get_or_insert_with(|| {
+                let fmt = theme_doc.as_ref().and_then(|d| descendant(d.root_element(), "fmtScheme"));
+                let ln_w = theme_text.as_deref().map(ShapeHost::theme_line_widths).unwrap_or([0.75, 1.5, 2.25]);
+                ShapeHost::new(zip, &wb.theme, fmt, ln_w, ctx)
+            });
+            let (cmds, (w, h)) = host.render(holder, &rels, ctx);
+            if !cmds.is_empty() {
+                out.push(Drawing { anchor, content: Content::Shapes(cmds, w, h) });
+            }
+            continue;
+        }
+        if let Some(pic) = (local(item) == "pic").then_some(item) {
             let Some(blip_fill) = child(pic, "blipFill") else { continue };
             let Some(embed) = child(blip_fill, "blip").and_then(|b| attr(b, "embed")) else { continue };
             let Some(target) = rels.target(embed) else { continue };
@@ -95,7 +126,7 @@ pub(crate) fn load_drawings(wb: &Wb, si: u32, rid: &str, font: FontSpec, images:
                 [v("l"), v("t"), v("r"), v("b")]
             });
             out.push(Drawing { anchor, content: Content::Image(img, crop) });
-        } else if let Some(gf) = descendant(a, "graphicFrame") {
+        } else if let Some(gf) = (local(item) == "graphicFrame").then_some(item) {
             let Some(cid) = descendant(gf, "chart").and_then(|c| attr(c, "id")) else { continue };
             let Some(cpath) = rels.target(cid) else { continue };
             let Some(ctext) = zip.read_text(cpath) else { continue };

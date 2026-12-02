@@ -546,3 +546,54 @@ fn raster_respects_clip_and_background() {
     assert_eq!(px(10, 50), &[255, 0, 0], "inside the clip");
     assert_eq!(px(90, 50), &[0, 0, 255], "outside the clip keeps the background");
 }
+
+// ---------------------------------------------------------------- worksheet shapes
+
+/// A worksheet drawing with shapes (no pictures or charts) — e.g. a flowchart built from
+/// rectangles and connectors — must be drawn, not skipped.
+#[test]
+fn worksheet_shapes_and_connectors_are_drawn() {
+    if ctx().is_none() {
+        return;
+    }
+    let ct = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>"#;
+    let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+    let wb = br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Flow" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let wb_rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let sheet = br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData/><drawing r:id="rId1"/></worksheet>"#;
+    let sheet_rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#;
+    // Red rectangle at (100,100)-(200,150) pt, a blue vertical connector below it, and a green
+    // ellipse anchored to cells (B10:D14) - inside a group to exercise group transforms.
+    let drawing = br#"<?xml version="1.0" encoding="UTF-8"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+<xdr:absoluteAnchor><xdr:pos x="1270000" y="1270000"/><xdr:ext cx="1270000" cy="635000"/><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="box"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="1270000" y="1270000"/><a:ext cx="1270000" cy="635000"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></xdr:spPr><xdr:txBody><a:bodyPr anchor="ctr"/><a:p><a:r><a:rPr sz="1100"/><a:t>Start</a:t></a:r></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:absoluteAnchor>
+<xdr:absoluteAnchor><xdr:pos x="1905000" y="1905000"/><xdr:ext cx="1" cy="635000"/><xdr:cxnSp macro=""><xdr:nvCxnSpPr><xdr:cNvPr id="3" name="edge"/><xdr:cNvCxnSpPr/></xdr:nvCxnSpPr><xdr:spPr><a:xfrm><a:off x="1905000" y="1905000"/><a:ext cx="0" cy="635000"/></a:xfrm><a:prstGeom prst="straightConnector1"><a:avLst/></a:prstGeom><a:ln w="38100"><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill><a:tailEnd type="triangle"/></a:ln></xdr:spPr></xdr:cxnSp><xdr:clientData/></xdr:absoluteAnchor>
+<xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>14</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>18</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="4" name="g"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1219200" cy="762000"/><a:chOff x="0" y="0"/><a:chExt cx="1219200" cy="762000"/></a:xfrm></xdr:grpSpPr><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="5" name="oval"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1219200" cy="762000"/></a:xfrm><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></xdr:spPr></xdr:sp></xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor>
+</xdr:wsDr>"#;
+    let zip = make_zip(&[
+        ("[Content_Types].xml", ct, 8),
+        ("_rels/.rels", rels, 8),
+        ("xl/workbook.xml", wb, 8),
+        ("xl/_rels/workbook.xml.rels", wb_rels, 8),
+        ("xl/worksheets/sheet1.xml", sheet, 8),
+        ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels, 8),
+        ("xl/drawings/drawing1.xml", drawing, 8),
+    ]);
+    let conv = officelite_core::Converter::new(officelite_core::Options::default());
+    let opts = officelite_core::raster::ImageOptions { format: officelite_core::raster::ImageFormat::Png, dpi: 72.0, threads: 1, ..Default::default() };
+    let mut pages = Vec::new();
+    conv.convert_to_images(&zip, Some("flow.xlsx"), &opts, &mut |_, png| {
+        pages.push(png);
+        Ok(())
+    })
+    .expect("conversion succeeds");
+    assert_eq!(pages.len(), 1);
+    let img = officelite_core::image::decode_rgba(&ImageSource::new(pages.remove(0)), 1 << 30).expect("valid png");
+    let count = |pred: &dyn Fn(&[u8]) -> bool| img.data.chunks(4).filter(|p| pred(p)).count();
+    let red = count(&|p| p[0] > 200 && p[1] < 60 && p[2] < 60);
+    let blue = count(&|p| p[2] > 200 && p[0] < 60 && p[1] < 60);
+    let green = count(&|p| p[1] > 200 && p[0] < 60 && p[2] < 60);
+    // 100 x 50 pt box (minus rounded corners and its label), a 3 pt x ~50 pt line, a ~96 x 60 pt ellipse.
+    assert!(red > 3500, "rectangle missing: {red} red pixels");
+    assert!(blue > 100, "connector missing: {blue} blue pixels");
+    assert!(green > 3000, "grouped ellipse missing: {green} green pixels");
+}
