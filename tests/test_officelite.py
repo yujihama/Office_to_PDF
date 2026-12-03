@@ -1,280 +1,88 @@
-"""Comprehensive test suite for `officelite_pdf`."""
+"""End-to-end tests of the `officelite_pdf` package (native engine through the Python API and CLIs).
+
+Run with `python -m pytest tests` or `python -m unittest discover -s tests`.
+"""
 
 from __future__ import annotations
 
 import asyncio
+from contextlib import redirect_stdout
+import io
 from io import BytesIO
+import json
+import os
 from pathlib import Path
+import random
+import re
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
+import zipfile
 
 from docx import Document
-from docx.shared import Inches as DocxInches, Pt as DocxPt, RGBColor as DocxRGB
+from docx.shared import Inches as DocxInches
 import openpyxl
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from PIL import Image, ImageDraw
+from PIL import Image
 from pptx import Presentation
-from pptx.chart.data import CategoryChartData
-from pptx.dml.color import RGBColor as PptxRGB
-from pptx.enum.chart import XL_CHART_TYPE
-from pptx.enum.shapes import MSO_SHAPE
-from pptx.enum.text import PP_ALIGN
-from pptx.util import Inches as PptxInches, Pt as PptxPt
+from pptx.util import Inches as PptxInches
 from pypdf import PdfReader
 
-from officelite_pdf import (
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
+
+from officelite_pdf import (  # noqa: E402
     AsyncConverterPool,
+    ConversionError,
     ConversionOptions,
     ConverterPool,
+    OfficeConverter,
     UnsupportedOfficeFormatError,
+    available_font_families,
     convert,
+    convert_batch,
     convert_bytes,
+    describe_sheets,
+    detect_office_format,
 )
-from officelite_pdf.cli import main as cli_main
+from officelite_pdf.cli import main as cli_main  # noqa: E402
+from tests.sample_docs import build_sample_docx, build_sample_pptx, build_sample_xlsx  # noqa: E402,F401
+
+NATIVE_BIN = REPO_ROOT / "target" / "release" / "officelite-pdf"
 
 
-def build_sample_docx(path: Path) -> None:
-    doc = Document()
-    sec = doc.sections[0]
-    sec.header.paragraphs[0].text = "内部統制・AIガバナンス監査レポート (Confidential)"
-    sec.footer.paragraphs[0].text = "OfficeLite-PDF Verification"
-
-    doc.add_heading("生成AIエージェント統制および軽量PDF変換基盤の評価報告", level=0)
-    p_intro = doc.add_paragraph()
-    r1 = p_intro.add_run("本ドキュメントは、")
-    r2 = p_intro.add_run("LibreOfficeを起動せずにOpenXMLから直接PDFを生成する軽量ライブラリ")
-    r2.bold = True
-    r2.font.color.rgb = DocxRGB(0x1D, 0x4E, 0xD8)
-    p_intro.add_run("のレイアウト品質・日本語禁則処理（句読点や括弧「テスト」の折り返し）・表組描画を検証するためのサンプルです。")
-
-    doc.add_heading("1. アーキテクチャ上の主要メリット", level=1)
-    for item in [
-        "プロセス起動オーバーヘッドゼロ：soffice.bin や javaldx のコールドスタートを完全に排除。",
-        "圧倒的な省メモリ性：単一プロセス内のスレッドプールでフォントキャッシュを共有し、並行変換時のRSS急増を抑制。",
-        "日本語・CJKネイティブ対応：Noto Sans CJK JP サブセット埋め込みおよび禁則折り返しを標準実装。",
-    ]:
-        doc.add_paragraph(item, style="List Bullet")
-
-    doc.add_heading("2. 方式別リソース比較サマリ", level=1)
-    tbl = doc.add_table(rows=4, cols=4)
-    headers = ["変換エンジン", "1ワーカーあたりメモリ", "8並行時の総メモリ目安", "プロファイル競合"]
-    rows_data = [
-        ["LibreOffice (--headless)", "216 MiB", "1,663 MiB", "あり（一時Dir分離が必要）"],
-        ["OfficeLite-PDF (Cairo)", "131 MiB (共有)", "351 MiB", "なし（インプロセス）"],
-        ["OfficeLite-PDF (ReportLab)", "76 MiB (共有)", "93.5 MiB", "なし（純Pythonホイール）"],
-    ]
-    for c_i, h_txt in enumerate(headers):
-        tbl.cell(0, c_i).text = h_txt
-    for r_i, r_vals in enumerate(rows_data, start=1):
-        for c_i, val in enumerate(r_vals):
-            tbl.cell(r_i, c_i).text = val
-
-    # Add a small inline diagram PNG
-    img = Image.new("RGB", (480, 110), (241, 245, 249))
-    drw = ImageDraw.Draw(img)
-    drw.rounded_rectangle((12, 14, 468, 96), radius=10, outline=(37, 99, 235), width=3, fill=(255, 255, 255))
-    drw.rectangle((26, 30, 140, 80), fill=(37, 99, 235))
-    drw.rectangle((180, 30, 300, 80), fill=(13, 148, 136))
-    drw.rectangle((340, 30, 454, 80), fill=(15, 23, 42))
-    img_buf = BytesIO()
-    img.save(img_buf, format="PNG")
-    img_buf.seek(0)
-    doc.add_heading("3. ストリーミングパイプライン構成図", level=2)
-    doc.add_picture(img_buf, width=DocxInches(4.5))
-
-    doc.save(str(path))
+def pdf_text(pdf: bytes | Path) -> str:
+    """All text of a PDF with whitespace removed (layout-independent comparison)."""
+    reader = PdfReader(BytesIO(pdf) if isinstance(pdf, bytes) else str(pdf))
+    return re.sub(r"\s+", "", "".join(page.extract_text() or "" for page in reader.pages))
 
 
-def build_sample_xlsx(path: Path) -> None:
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "部門別予算実績サマリ"
+def _bidi_element():
+    from docx.oxml import OxmlElement
 
-    ws.merge_cells("A1:F1")
-    ws["A1"] = "2026年度 第3四半期 部門別クラウド・AI基盤コスト管理表"
-    ws["A1"].font = Font(size=14, bold=True, color="FFFFFF")
-    ws["A1"].fill = PatternFill("solid", fgColor="0F172A")
-    ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
-    ws.row_dimensions[1].height = 28
-
-    headers = ["部門名", "年間予算 (円)", "Q3累計実績 (円)", "予算消化率", "残予算 (円)", "ステータス判定"]
-    thin = Side(style="thin", color="CBD5E1")
-    med_bottom = Side(style="medium", color="1E293B")
-
-    for col_idx, h in enumerate(headers, start=1):
-        cell = ws.cell(row=2, column=col_idx, value=h)
-        cell.font = Font(size=10, bold=True, color="1E293B")
-        cell.fill = PatternFill("solid", fgColor="E2E8F0")
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-        cell.border = Border(top=thin, bottom=med_bottom, left=thin, right=thin)
-    ws.row_dimensions[2].height = 22
-
-    depts = [
-        ("内部監査AI推進室", 24000000, 16800000),
-        ("データ基盤エンジニアリング部", 45000000, 39600000),
-        ("セキュリティ統制部", 18000000, 11700000),
-        ("コーポレートIT部門", 32000000, 22400000),
-    ]
-
-    for idx, (d_name, budget, actual) in enumerate(depts, start=3):
-        ws.cell(row=idx, column=1, value=d_name)
-        c_b = ws.cell(row=idx, column=2, value=budget)
-        c_a = ws.cell(row=idx, column=3, value=actual)
-        c_rate = ws.cell(row=idx, column=4, value=f"=C{idx}/B{idx}")
-        c_rem = ws.cell(row=idx, column=5, value=f"=B{idx}-C{idx}")
-        c_st = ws.cell(row=idx, column=6, value=f'=IF(D{idx}>0.85,"要注意","適正")')
-
-        c_b.number_format = "¥#,##0"
-        c_a.number_format = "¥#,##0"
-        c_rate.number_format = "0.0%"
-        c_rem.number_format = "¥#,##0"
-        c_st.alignment = Alignment(horizontal="center")
-        for col_i in range(1, 7):
-            ws.cell(row=idx, column=col_i).border = Border(top=thin, bottom=thin, left=thin, right=thin)
-        ws.row_dimensions[idx].height = 20
-
-    # Summary total row using uncached formulas!
-    tot_r = 7
-    ws.cell(row=tot_r, column=1, value="合計 / 平均").font = Font(bold=True)
-    ws.cell(row=tot_r, column=2, value="=SUM(B3:B6)").number_format = "¥#,##0"
-    ws.cell(row=tot_r, column=3, value="=SUM(C3:C6)").number_format = "¥#,##0"
-    ws.cell(row=tot_r, column=4, value="=C7/B7").number_format = "0.0%"
-    ws.cell(row=tot_r, column=5, value="=SUM(E3:E6)").number_format = "¥#,##0"
-    ws.cell(row=tot_r, column=6, value='=IF(D7>0.85,"超過警戒","計画内")').alignment = Alignment(horizontal="center")
-
-    double_bottom = Side(style="double", color="0F172A")
-    for col_i in range(1, 7):
-        cell = ws.cell(row=tot_r, column=col_i)
-        cell.font = Font(size=10, bold=True, color="0F172A")
-        cell.fill = PatternFill("solid", fgColor="F8FAFC")
-        cell.border = Border(top=med_bottom, bottom=double_bottom, left=thin, right=thin)
-    ws.row_dimensions[tot_r].height = 22
-
-    widths = [28, 18, 18, 14, 18, 16]
-    for i, w in enumerate(widths, start=1):
-        ws.column_dimensions[openpyxl.utils.get_column_letter(i)].width = w
-
-    wb.save(str(path))
+    return OxmlElement("w:bidi")
 
 
-def build_sample_pptx(path: Path) -> None:
-    prs = Presentation()
-    prs.slide_width = PptxInches(13.333)
-    prs.slide_height = PptxInches(7.5)
-    blank_layout = prs.slide_layouts[6]
-
-    # Slide 1: Dark Executive Title Slide
-    s1 = prs.slides.add_slide(blank_layout)
-    bg1 = s1.background.fill
-    bg1.solid()
-    bg1.fore_color.rgb = PptxRGB(0x0F, 0x17, 0x2A)
-
-    accent_bar = s1.shapes.add_shape(MSO_SHAPE.RECTANGLE, PptxInches(0.8), PptxInches(2.1), PptxInches(0.12), PptxInches(2.4))
-    accent_bar.fill.solid()
-    accent_bar.fill.fore_color.rgb = PptxRGB(0x38, 0xBD, 0xF8)
-    accent_bar.line.fill.background()
-
-    tb1 = s1.shapes.add_textbox(PptxInches(1.15), PptxInches(2.05), PptxInches(10.8), PptxInches(1.6))
-    p1 = tb1.text_frame.paragraphs[0]
-    p1.text = "OfficeLite-PDF アーキテクチャ概要"
-    p1.font.size = PptxPt(36)
-    p1.font.bold = True
-    p1.font.color.rgb = PptxRGB(0xFF, 0xFF, 0xFF)
-
-    p2 = tb1.text_frame.add_paragraph()
-    p2.text = "LibreOffice不要・省メモリ・高並行処理を実現する次世代OpenXML→PDF変換エンジン"
-    p2.font.size = PptxPt(18)
-    p2.font.color.rgb = PptxRGB(0x94, 0xA3, 0xB8)
-    p2.space_before = PptxPt(14)
-
-    # Slide 2: KPI Cards + Native Bar Chart + Summary Table
-    s2 = prs.slides.add_slide(blank_layout)
-    hdr = s2.shapes.add_textbox(PptxInches(0.6), PptxInches(0.4), PptxInches(12.0), PptxInches(0.8))
-    hp = hdr.text_frame.paragraphs[0]
-    hp.text = "並行起動時のメモリ消費量を90%以上削減しつつ高速ベクター変換を実現"
-    hp.font.size = PptxPt(22)
-    hp.font.bold = True
-    hp.font.color.rgb = PptxRGB(0x0F, 0x17, 0x2A)
-
-    kpis = [
-        ("メモリ削減率 (8並行)", "-93%", "LibreOffice 2.4GB → 約90MB", PptxRGB(0x25, 0x63, 0xEB)),
-        ("平均変換レイテンシ", "35 ms", "コールドスタート待機ゼロ", PptxRGB(0x0D, 0x94, 0x88)),
-        ("対応フォーマット", "3 形式", "DOCX / XLSX / PPTX ネイティブ", PptxRGB(0x7C, 0x3A, 0xED)),
-    ]
-    for idx, (label, metric, sub, col) in enumerate(kpis):
-        left = PptxInches(0.6 + idx * 4.15)
-        card = s2.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, left, PptxInches(1.35), PptxInches(3.85), PptxInches(1.65))
-        card.fill.solid()
-        card.fill.fore_color.rgb = PptxRGB(0xF8, 0xFA, 0xFC)
-        card.line.color.rgb = PptxRGB(0xCB, 0xD5, 0xE1)
-
-        tf = card.text_frame
-        tf.word_wrap = True
-        cp0 = tf.paragraphs[0]
-        cp0.text = label
-        cp0.alignment = PP_ALIGN.LEFT
-        cp0.font.size = PptxPt(12)
-        cp0.font.color.rgb = PptxRGB(0x47, 0x55, 0x69)
-
-        cp1 = tf.add_paragraph()
-        cp1.text = metric
-        cp1.font.size = PptxPt(28)
-        cp1.font.bold = True
-        cp1.font.color.rgb = col
-
-        cp2 = tf.add_paragraph()
-        cp2.text = sub
-        cp2.font.size = PptxPt(10.5)
-        cp2.font.color.rgb = PptxRGB(0x64, 0x74, 0x8B)
-
-    # Left: Native Column Chart
-    c_data = CategoryChartData()
-    c_data.categories = ["1 Worker", "4 Workers", "8 Workers"]
-    c_data.add_series("LibreOffice (MB)", (310, 1180, 2320))
-    c_data.add_series("OfficeLite-PDF (MB)", (78, 86, 94))
-    chart_frame = s2.shapes.add_chart(
-        XL_CHART_TYPE.COLUMN_CLUSTERED,
-        PptxInches(0.6),
-        PptxInches(3.35),
-        PptxInches(6.1),
-        PptxInches(3.6),
-        c_data,
-    )
-    chart_frame.chart.has_title = True
-    chart_frame.chart.chart_title.text_frame.text = "並行ワーカー数別の総メモリ使用量比較 (MB)"
-
-    # Right: Comparison Table
-    t_shape = s2.shapes.add_table(4, 3, PptxInches(7.0), PptxInches(3.35), PptxInches(5.7), PptxInches(3.2))
-    tbl = t_shape.table
-    t_rows = [
-        ["評価項目", "LibreOffice", "OfficeLite-PDF"],
-        ["起動方式", "外部C++プロセス起動", "インプロセス直接変換"],
-        ["ロック競合", "プロファイル競合あり", "スレッドセーフ共有"],
-        ["数式・図形", "フルスイート読込", "軽量評価＋ベクター描画"],
-    ]
-    for r_i, r_vals in enumerate(t_rows):
-        for c_i, v in enumerate(r_vals):
-            cell = tbl.cell(r_i, c_i)
-            cell.text = v
-            p = cell.text_frame.paragraphs[0]
-            p.font.size = PptxPt(11)
-            if r_i == 0:
-                cell.fill.solid()
-                cell.fill.fore_color.rgb = PptxRGB(0x1E, 0x29, 0x3B)
-                p.font.bold = True
-                p.font.color.rgb = PptxRGB(0xFF, 0xFF, 0xFF)
-
-    prs.save(str(path))
+def make_jpeg(width: int = 320, height: int = 200) -> bytes:
+    img = Image.new("RGB", (width, height))
+    px = img.load()
+    for y in range(height):
+        for x in range(width):
+            px[x, y] = (x * 255 // width, y * 255 // height, (x + y) % 256)
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
 
 
 class OfficeLiteTestSuite(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmpdir = tempfile.TemporaryDirectory()
-        root = Path(cls.tmpdir.name)
-        cls.docx_path = root / "sample.docx"
-        cls.xlsx_path = root / "sample.xlsx"
-        cls.pptx_path = root / "sample.pptx"
+        cls.root = Path(cls.tmpdir.name)
+        cls.docx_path = cls.root / "sample.docx"
+        cls.xlsx_path = cls.root / "sample.xlsx"
+        cls.pptx_path = cls.root / "sample.pptx"
         build_sample_docx(cls.docx_path)
         build_sample_xlsx(cls.xlsx_path)
         build_sample_pptx(cls.pptx_path)
@@ -283,41 +91,383 @@ class OfficeLiteTestSuite(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.tmpdir.cleanup()
 
-    def test_docx_xlsx_pptx_cairo_and_reportlab(self) -> None:
-        for backend in ("cairo", "reportlab"):
-            for src, min_pages in ((self.docx_path, 1), (self.xlsx_path, 1), (self.pptx_path, 2)):
-                out_pdf = Path(self.tmpdir.name) / f"{src.stem}_{backend}.pdf"
-                res = convert(src, out_pdf, backend=backend)
-                self.assertEqual(res.backend_used, backend)
-                self.assertGreaterEqual(res.pages, min_pages)
-                self.assertTrue(out_pdf.exists())
-                self.assertGreater(out_pdf.stat().st_size, 1500)
-                reader = PdfReader(str(out_pdf))
-                self.assertEqual(len(reader.pages), res.pages)
+    # ------------------------------------------------------------------ basic conversion
 
-    def test_in_memory_bytes_conversion_without_extension(self) -> None:
+    def test_each_format_converts_to_a_valid_pdf(self) -> None:
+        for src, fmt, min_pages in ((self.docx_path, "docx", 1), (self.xlsx_path, "xlsx", 1), (self.pptx_path, "pptx", 2)):
+            out_pdf = self.root / f"{src.stem}_{fmt}.pdf"
+            res = convert(src, out_pdf)
+            self.assertEqual(res.format, fmt)
+            self.assertEqual(res.backend_used, "native")
+            self.assertGreaterEqual(res.pages, min_pages)
+            self.assertEqual(out_pdf.stat().st_size, res.pdf_size_bytes)
+            reader = PdfReader(str(out_pdf))
+            self.assertEqual(len(reader.pages), res.pages)
+            # No temporary files are left behind next to the output.
+            self.assertEqual([p.name for p in self.root.glob("*.tmp*")], [])
+
+    def test_default_output_path_is_next_to_the_input(self) -> None:
+        src = self.root / "copy_for_default.docx"
+        src.write_bytes(self.docx_path.read_bytes())
+        res = convert(src)
+        self.assertEqual(Path(res.output_path), src.with_suffix(".pdf"))
+        self.assertTrue(src.with_suffix(".pdf").exists())
+
+    def test_text_content_is_preserved_and_searchable(self) -> None:
+        docx_text = pdf_text(convert_bytes(self.docx_path.read_bytes()))
+        for needle in ("生成AIエージェント統制", "アーキテクチャ上の主要メリット", "LibreOffice(--headless)", "プロファイル競合", "1,663MiB"):
+            self.assertIn(needle, docx_text)
+
+        pptx_text = pdf_text(convert_bytes(self.pptx_path.read_bytes()))
+        for needle in ("OfficeLite-PDFアーキテクチャ概要", "メモリ削減率(8並行)", "-93%", "インプロセス直接変換", "8Workers"):
+            self.assertIn(needle, pptx_text)
+
+    def test_spreadsheet_formulas_and_number_formats(self) -> None:
+        # The sample workbook is written by openpyxl and therefore has NO cached formula results:
+        # the engine has to evaluate SUM / IF / arithmetic itself and apply the number formats.
+        text = pdf_text(convert_bytes(self.xlsx_path.read_bytes()))
+        for needle in ("部門別クラウド・AI基盤コスト管理表", "内部監査AI推進室", "¥24,000,000", "70.0%", "88.0%", "¥7,200,000", "要注意", "適正", "¥119,000,000", "¥90,500,000", "76.1%", "計画内"):
+            self.assertIn(needle, text)
+
+    def test_fonts_are_embedded_subsets(self) -> None:
+        for src in (self.docx_path, self.xlsx_path, self.pptx_path):
+            reader = PdfReader(BytesIO(convert_bytes(src.read_bytes())))
+            fonts = {}
+            for page in reader.pages:
+                res = page["/Resources"]
+                for name, ref in (res.get("/Font") or {}).items():
+                    fonts[name] = ref.get_object()
+            self.assertTrue(fonts, f"{src.name}: no fonts found")
+            for name, font in fonts.items():
+                desc = font["/DescendantFonts"][0].get_object()["/FontDescriptor"].get_object()
+                self.assertTrue("/FontFile2" in desc or "/FontFile3" in desc, f"{src.name}: font {name} is not embedded")
+                self.assertRegex(str(font["/BaseFont"]), r"^/[A-Z]{6}\+", "embedded fonts must be subsets")
+                self.assertIn("/ToUnicode", font)
+
+    def test_slides_keep_their_exact_size(self) -> None:
+        reader = PdfReader(BytesIO(convert_bytes(self.pptx_path.read_bytes())))
+        self.assertEqual(len(reader.pages), 2)
+        for page in reader.pages:
+            self.assertAlmostEqual(float(page.mediabox.width), 13.333 * 72, delta=0.5)
+            self.assertAlmostEqual(float(page.mediabox.height), 7.5 * 72, delta=0.5)
+
+    def test_output_is_deterministic(self) -> None:
+        for src in (self.docx_path, self.xlsx_path, self.pptx_path):
+            raw = src.read_bytes()
+            self.assertEqual(convert_bytes(raw), convert_bytes(raw), f"{src.name}: output differs between runs")
+
+    # ------------------------------------------------------------------ inputs
+
+    def test_in_memory_inputs_without_file_name(self) -> None:
         raw = self.xlsx_path.read_bytes()
-        pdf_bytes = convert_bytes(raw)
-        self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
-        reader = PdfReader(BytesIO(pdf_bytes))
-        self.assertGreaterEqual(len(reader.pages), 1)
+        for data in (raw, bytearray(raw), memoryview(raw), BytesIO(raw)):
+            pdf = convert_bytes(data)
+            self.assertTrue(pdf.startswith(b"%PDF-"))
+            self.assertGreaterEqual(len(PdfReader(BytesIO(pdf)).pages), 1)
 
-    def test_concurrent_thread_and_process_pools(self) -> None:
+    def test_format_is_detected_from_content_not_from_the_name(self) -> None:
+        self.assertEqual(detect_office_format(self.docx_path), "docx")
+        self.assertEqual(detect_office_format(self.xlsx_path.read_bytes()), "xlsx")
+        # A PowerPoint file with a misleading name is still converted as a presentation.
+        res = OfficeConverter().convert_bytes(self.pptx_path.read_bytes(), filename_hint="wrong_extension.docx")
+        self.assertEqual(res.format, "pptx")
+        self.assertEqual(res.pages, 2)
+
+    def test_invalid_inputs_raise_clear_errors(self) -> None:
+        with self.assertRaises(UnsupportedOfficeFormatError):
+            convert_bytes(b"not a zip file", filename_hint="broken.bin")
+        with self.assertRaises(UnsupportedOfficeFormatError):
+            convert_bytes(b"")
+        with self.assertRaises(UnsupportedOfficeFormatError):
+            # OLE2 header = legacy .doc/.xls/.ppt or an encrypted file
+            convert_bytes(bytes.fromhex("D0CF11E0A1B11AE1") + b"\0" * 600, filename_hint="old.doc")
+        # A ZIP that is not an Office document.
+        buf = BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("hello.txt", "hi")
+        with self.assertRaises(UnsupportedOfficeFormatError):
+            convert_bytes(buf.getvalue())
+        with self.assertRaises(OSError):
+            convert(self.root / "does_not_exist.docx", self.root / "x.pdf")
+        self.assertFalse((self.root / "x.pdf").exists())
+
+    def test_damaged_documents_never_crash(self) -> None:
+        """Truncated / bit-flipped files must give a PDF or one of our exceptions - nothing else."""
+        rnd = random.Random(1234)
+        for src in (self.docx_path, self.xlsx_path, self.pptx_path):
+            raw = src.read_bytes()
+            for i in range(60):
+                data = bytearray(raw)
+                if i % 3 == 0:
+                    data = data[: rnd.randrange(1, len(data))]
+                else:
+                    for _ in range(rnd.randrange(1, 40)):
+                        data[rnd.randrange(len(data))] = rnd.randrange(256)
+                try:
+                    pdf = convert_bytes(bytes(data), filename_hint=src.name)
+                    self.assertTrue(pdf.startswith(b"%PDF-"))
+                except (UnsupportedOfficeFormatError, ConversionError):
+                    pass
+
+    # ------------------------------------------------------------------ languages
+
+    def test_multilingual_document(self) -> None:
+        families = " ".join(available_font_families())
+        needed = {"arabic": "مرحبا", "hebrew": "שלום", "cjk": "中文报告", "dejavu": "Привет"}
+        doc = Document()
+        doc.add_paragraph("English text and Привет мир.")
+        p = doc.add_paragraph("مرحبا يا عالم")
+        p._p.get_or_add_pPr().append(_bidi_element())
+        doc.add_paragraph("שלום עולם")
+        doc.add_paragraph("这是中文报告。")
+        buf = BytesIO()
+        doc.save(buf)
+        pdf = convert_bytes(buf.getvalue())
+        text = pdf_text(pdf)
+        for family, word in needed.items():
+            if family in families:
+                self.assertIn(word.replace(" ", ""), text, f"{word!r} missing (fonts: {family})")
+        reader = PdfReader(BytesIO(pdf))
+        embedded = " ".join(str(f["/BaseFont"]) for f in (ref.get_object() for ref in reader.pages[0]["/Resources"]["/Font"].values()))
+        if "noto sans arabic" in families:
+            self.assertIn("Arabic", embedded)
+        if "noto sans cjk sc" in families:
+            # Han-only text without kana is Chinese: the Simplified Chinese glyph style is used.
+            self.assertIn("CJKsc", embedded)
+
+    def test_language_option_selects_glyph_style(self) -> None:
+        if "noto sans cjk sc" not in " ".join(available_font_families()):
+            self.skipTest("Noto CJK fonts not installed")
+        doc = Document()
+        doc.add_paragraph("骨直角")
+        buf = BytesIO()
+        doc.save(buf)
+        def fonts_for(lang):
+            pdf = convert_bytes(buf.getvalue(), options=ConversionOptions(language=lang))
+            reader = PdfReader(BytesIO(pdf))
+            return " ".join(str(f.get_object()["/BaseFont"]) for f in reader.pages[0]["/Resources"]["/Font"].values())
+        self.assertIn("CJKjp", fonts_for("ja-JP"))
+        self.assertIn("CJKsc", fonts_for("zh-CN"))
+        self.assertIn("CJKtc", fonts_for("zh-TW"))
+        self.assertIn("CJKkr", fonts_for("ko"))
+
+    # ------------------------------------------------------------------ image output
+
+    def test_png_and_jpeg_output(self) -> None:
+        from officelite_pdf import convert_to_images
+
+        out_base = self.root / "img_out" / "deck"
+        paths = convert_to_images(self.pptx_path, out_base, dpi=72)
+        self.assertEqual([Path(p).name for p in paths], ["deck-1.png", "deck-2.png"])
+        with Image.open(paths[0]) as im:
+            self.assertEqual(im.format, "PNG")
+            # 13.333 x 7.5 inch slide at 72 dpi
+            self.assertEqual(im.size, (960, 540))
+        jpgs = convert_to_images(self.docx_path.read_bytes(), image_format="jpeg", dpi=50)
+        self.assertEqual(len(jpgs), 1)
+        with Image.open(BytesIO(jpgs[0])) as im:
+            self.assertEqual(im.format, "JPEG")
+            self.assertEqual(im.size, (round(8.5 * 50), round(11 * 50)))
+
+    def test_image_output_matches_pdf_rendering(self) -> None:
+        import pypdfium2 as pdfium
+        from PIL import ImageChops, ImageStat
+
+        for src in (self.docx_path, self.xlsx_path, self.pptx_path):
+            raw = src.read_bytes()
+            pdf = pdfium.PdfDocument(convert_bytes(raw))
+            images = convert_bytes(raw, options=ConversionOptions(output_format="png", dpi=60))
+            self.assertIsInstance(images, list)
+            self.assertEqual(len(images), len(pdf))
+            for i, png in enumerate(images):
+                ours = Image.open(BytesIO(png)).convert("RGB")
+                ref = pdf[i].render(scale=60 / 72).to_pil().convert("RGB").resize(ours.size)
+                diff = sum(ImageStat.Stat(ImageChops.difference(ours, ref)).mean) / 3
+                self.assertLess(diff, 6.0, f"{src.name} page {i + 1} differs from the PDF rendering ({diff:.2f})")
+
+    def test_image_output_errors_leave_no_files(self) -> None:
+        bad = self.root / "bad_img.docx"
+        bad.write_bytes(b"garbage")
+        out_dir = self.root / "img_bad"
+        with self.assertRaises(UnsupportedOfficeFormatError):
+            OfficeConverter(ConversionOptions(output_format="png")).convert_file(bad, out_dir / "x")
+        self.assertFalse(out_dir.exists() and any(out_dir.iterdir()))
+        with self.assertRaises(ValueError):
+            ConversionOptions(output_format="gif")
+
+    # ------------------------------------------------------------------ images
+
+    def test_jpeg_images_are_embedded_without_reencoding(self) -> None:
+        jpeg = make_jpeg()
+        doc = Document()
+        doc.add_paragraph("photo below")
+        doc.add_picture(BytesIO(jpeg), width=DocxInches(3))
+        buf = BytesIO()
+        doc.save(buf)
+        pdf = convert_bytes(buf.getvalue())
+        self.assertIn(jpeg, pdf, "the original JPEG stream must appear byte-for-byte in the PDF")
+        self.assertIn(b"/DCTDecode", pdf)
+
+    def test_repeated_image_is_stored_once(self) -> None:
+        jpeg = make_jpeg(200, 120)
+        prs = Presentation()
+        for _ in range(5):
+            slide = prs.slides.add_slide(prs.slide_layouts[6])
+            slide.shapes.add_picture(BytesIO(jpeg), PptxInches(1), PptxInches(1), width=PptxInches(3))
+        buf = BytesIO()
+        prs.save(buf)
+        pdf = convert_bytes(buf.getvalue())
+        self.assertEqual(len(PdfReader(BytesIO(pdf)).pages), 5)
+        self.assertEqual(pdf.count(jpeg), 1, "a logo used on every slide must be embedded only once")
+
+    # ------------------------------------------------------------------ options
+
+    def test_max_pages_limits_the_output(self) -> None:
+        opts = ConversionOptions(max_pages=1)
+        pdf = convert_bytes(self.pptx_path.read_bytes(), options=opts)
+        self.assertEqual(len(PdfReader(BytesIO(pdf)).pages), 1)
+
+    def test_compress_level_trades_size_for_cpu(self) -> None:
+        raw = self.docx_path.read_bytes()
+        stored = convert_bytes(raw, options=ConversionOptions(compress_level=0))
+        packed = convert_bytes(raw, options=ConversionOptions(compress_level=9))
+        self.assertLess(len(packed), len(stored))
+        self.assertEqual(pdf_text(stored), pdf_text(packed))
+
+    def test_sheet_fit_width_reduces_page_count_of_wide_sheets(self) -> None:
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        for r in range(1, 6):
+            for c in range(1, 31):
+                ws.cell(row=r, column=c, value=f"R{r}C{c}")
+        buf = BytesIO()
+        wb.save(buf)
+        normal = len(PdfReader(BytesIO(convert_bytes(buf.getvalue()))).pages)
+        fitted = len(PdfReader(BytesIO(convert_bytes(buf.getvalue(), options=ConversionOptions(sheet_fit_width=True)))).pages)
+        self.assertGreater(normal, 1, "30 default-width columns do not fit on one A4 page")
+        self.assertEqual(fitted, 1)
+
+    def test_sheet_layouts(self) -> None:
+        # A bold header and 12 sections of 25 rows separated by blank rows.
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append([f"Head{c}" for c in range(6)])
+        for cell in ws[1]:
+            cell.font = openpyxl.styles.Font(bold=True)
+        r = 2
+        for block in range(12):
+            for i in range(25):
+                for c in range(6):
+                    ws.cell(row=r, column=c + 1, value=f"S{block + 1}-{i}-{c}")
+                r += 1
+            r += 1
+        buf = BytesIO()
+        wb.save(buf)
+        raw = buf.getvalue()
+        pages = lambda layout: PdfReader(BytesIO(convert_bytes(raw, options=ConversionOptions(sheet_layout=layout)))).pages
+        auto = pages("auto")
+        self.assertGreater(len(auto), 1, "too long for one readable page")
+        for page in auto:
+            text = page.extract_text()
+            self.assertIn("Head0", text, "the header row is repeated on every page")
+            # Pages end at the blank rows between sections, never inside one.
+            last = [ln for ln in text.splitlines() if ln.strip()][-1]
+            self.assertIn("-24-", last, f"page ends inside a section: {last!r}")
+        self.assertEqual(len(pages("one-page")), 1)
+        content = pages("content")
+        self.assertEqual(len(content), 1)
+        self.assertGreater(float(content[0].mediabox.height), 841.89, "content page is taller than A4")
+        with self.assertRaises(ValueError):
+            ConversionOptions(sheet_layout="nope")
+
+    def test_sheet_options_and_description(self) -> None:
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "一覧"
+        ws.append([f"Head{c}" for c in range(6)])
+        for i in range(300):
+            ws.append([f"R{i}-{c}" for c in range(6)])
+        memo = wb.create_sheet("メモ")
+        memo["A1"] = "internal"
+        buf = BytesIO()
+        wb.save(buf)
+        raw = buf.getvalue()
+        opts = ConversionOptions(sheet_options={"一覧": {"layout": "rows", "repeat_rows": "1:1"}, "メモ": {"skip": True}})
+        sheets = describe_sheets(raw, options=opts)
+        self.assertEqual([s["name"] for s in sheets], ["一覧", "メモ"])
+        self.assertEqual(sheets[0]["pattern"], "rows")
+        self.assertEqual(sheets[0]["repeat_rows"], "1:1")
+        self.assertEqual(sheets[1]["pattern"], "skipped")
+        ranges = [p["range"] for p in sheets[0]["pages"]]
+        self.assertTrue(ranges[0].startswith("A1:F"), ranges)
+        pdf = PdfReader(BytesIO(convert_bytes(raw, options=opts)))
+        self.assertEqual(len(pdf.pages), len(ranges), "the description matches the output")
+        self.assertNotIn("internal", "".join(p.extract_text() for p in pdf.pages))
+        for page in pdf.pages:
+            self.assertIn("Head0", page.extract_text())
+        # Rule strings work too; mistakes are reported clearly.
+        self.assertEqual(describe_sheets(raw, options=ConversionOptions(sheet_options=["#2:skip"]))[1]["pattern"], "skipped")
+        with self.assertRaises(ValueError):
+            ConversionOptions(sheet_options={"一覧": {"layout": "zigzag"}})
+        with self.assertRaises(ValueError):
+            ConversionOptions(sheet_options={"一覧": {"colour": "red"}})
+
+    def test_font_listing(self) -> None:
+        fams = available_font_families()
+        self.assertIsInstance(fams, list)
+        self.assertTrue(fams, "no fonts found on this machine")
+
+    # ------------------------------------------------------------------ concurrency
+
+    def test_thread_and_process_pools(self) -> None:
         jobs = [
-            (self.docx_path, Path(self.tmpdir.name) / "pool_1.pdf"),
-            (self.xlsx_path, Path(self.tmpdir.name) / "pool_2.pdf"),
-            (self.pptx_path, Path(self.tmpdir.name) / "pool_3.pdf"),
-            (self.pptx_path, Path(self.tmpdir.name) / "pool_4.pdf"),
+            (self.docx_path, self.root / "pool_1.pdf"),
+            (self.xlsx_path, self.root / "pool_2.pdf"),
+            (self.pptx_path, self.root / "pool_3.pdf"),
+            (self.pptx_path, self.root / "pool_4.pdf"),
         ]
         with ConverterPool(max_workers=4, mode="thread") as t_pool:
             res_t = t_pool.convert_batch(jobs)
-            self.assertEqual(len(res_t), 4)
-            self.assertTrue(all(r.pdf_size_bytes > 1500 for r in res_t))
+        self.assertEqual([r.format for r in res_t], ["docx", "xlsx", "pptx", "pptx"])
+        self.assertTrue(all(Path(r.output_path).stat().st_size == r.pdf_size_bytes for r in res_t))
 
-        jobs_proc = [(src, Path(self.tmpdir.name) / f"proc_{i}.pdf") for i, (src, _) in enumerate(jobs)]
+        jobs_proc = [(src, self.root / f"proc_{i}.pdf") for i, (src, _) in enumerate(jobs)]
         with ConverterPool(max_workers=2, mode="process") as p_pool:
             res_p = p_pool.convert_batch(jobs_proc)
-            self.assertEqual(len(res_p), 4)
+        self.assertEqual(len(res_p), 4)
+        # Thread and process mode give byte-identical files.
+        for (_, a), (_, b) in zip(jobs, jobs_proc):
+            self.assertEqual(a.read_bytes(), b.read_bytes())
+
+    def test_batch_reports_failures_per_file(self) -> None:
+        bad = self.root / "bad.docx"
+        bad.write_bytes(b"garbage")
+        results = convert_batch([(self.docx_path, self.root / "ok.pdf"), (bad, self.root / "bad.pdf")], return_exceptions=True)
+        self.assertEqual(results[0].format, "docx")
+        self.assertIsInstance(results[1], UnsupportedOfficeFormatError)
+        with self.assertRaises(UnsupportedOfficeFormatError):
+            convert_batch([(bad, self.root / "bad.pdf")])
+
+    def test_many_threads_give_identical_results(self) -> None:
+        raw = {p.name: p.read_bytes() for p in (self.docx_path, self.xlsx_path, self.pptx_path)}
+        expected = {name: convert_bytes(data) for name, data in raw.items()}
+        errors: list = []
+
+        def worker() -> None:
+            try:
+                for _ in range(5):
+                    for name, data in raw.items():
+                        if convert_bytes(data) != expected[name]:
+                            errors.append(f"mismatch for {name}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(repr(exc))
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
 
     def test_async_converter_pool(self) -> None:
         async def _run():
@@ -326,21 +476,52 @@ class OfficeLiteTestSuite(unittest.TestCase):
                 res = await apool.convert_bytes(self.pptx_path.read_bytes(), filename_hint="deck.pptx")
                 self.assertEqual(res.pages, 2)
                 self.assertIsNotNone(res.pdf_bytes)
+                many = await apool.convert_many([self.docx_path, self.xlsx_path], output_dir=self.root / "async_out")
+                self.assertEqual([r.format for r in many], ["docx", "xlsx"])
             finally:
                 apool.shutdown()
 
         asyncio.run(_run())
 
-    def test_cli_batch_json(self) -> None:
-        out_dir = Path(self.tmpdir.name) / "cli_out"
-        rc = cli_main([str(self.docx_path), str(self.xlsx_path), "-o", str(out_dir), "-w", "2", "--json"])
+    # ------------------------------------------------------------------ command line
+
+    def test_python_cli_batch_json(self) -> None:
+        out_dir = self.root / "cli_out"
+        text = io.StringIO()
+        with redirect_stdout(text):
+            rc = cli_main([str(self.docx_path), str(self.xlsx_path), "-o", str(out_dir), "-w", "2", "--json"])
         self.assertEqual(rc, 0)
+        payload = json.loads(text.getvalue())
+        self.assertEqual(payload["files"], 2)
+        self.assertEqual(payload["failed"], 0)
+        # sample.docx and sample.xlsx share a stem: the outputs must not overwrite each other.
         self.assertTrue((out_dir / "sample_docx.pdf").exists())
         self.assertTrue((out_dir / "sample_xlsx.pdf").exists())
 
-    def test_invalid_file_raises(self) -> None:
-        with self.assertRaises(UnsupportedOfficeFormatError):
-            convert_bytes(b"not a zip file", filename_hint="broken.bin")
+    @unittest.skipUnless(NATIVE_BIN.exists(), "native binary not built (cargo build --release)")
+    def test_native_cli(self) -> None:
+        in_dir = self.root / "native_in"
+        (in_dir / "sub").mkdir(parents=True)
+        (in_dir / "a.docx").write_bytes(self.docx_path.read_bytes())
+        (in_dir / "sub" / "b.pptx").write_bytes(self.pptx_path.read_bytes())
+        (in_dir / "~$lock.docx").write_bytes(b"office lock file, must be ignored")
+        (in_dir / "notes.txt").write_text("ignored")
+        out_dir = self.root / "native_out"
+        proc = subprocess.run([str(NATIVE_BIN), str(in_dir), "-o", str(out_dir), "--json"], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["files"], 2)
+        self.assertEqual(len(PdfReader(str(out_dir / "a.pdf")).pages), payload["results"][0]["pages"])
+        self.assertEqual(len(PdfReader(str(out_dir / "sub" / "b.pdf")).pages), 2)
+        # The standalone binary and the Python package share one engine: same bytes.
+        self.assertEqual((out_dir / "a.pdf").read_bytes(), convert_bytes(self.docx_path.read_bytes()))
+
+        bad = self.root / "bad_native.docx"
+        bad.write_bytes(b"garbage")
+        proc = subprocess.run([str(NATIVE_BIN), str(bad), "-o", str(self.root / "bad_native.pdf")], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("FAIL", proc.stderr)
+        self.assertFalse((self.root / "bad_native.pdf").exists())
 
 
 if __name__ == "__main__":
