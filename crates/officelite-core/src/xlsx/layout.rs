@@ -10,6 +10,7 @@
 //!   at a blank row or before a heading: free).
 
 use crate::SheetLayout;
+pub(crate) use crate::sheet_rules::THIN_FILL;
 
 pub(crate) const A4: (f32, f32) = (595.28, 841.89);
 pub(crate) const A3: (f32, f32) = (841.89, 1190.55);
@@ -20,6 +21,9 @@ const CONTENT_MARGIN: f32 = 18.0;
 const MIN_FILL: f32 = 0.5;
 /// Cost of leaving a whole page empty; a boundary that leaves `x` of the page unused costs `x * SLACK_COST`.
 const SLACK_COST: f32 = 8.0;
+/// Diagrams: when a band of columns ends in a thin page, the cuts are retried aiming at equal
+/// page widths plus this much slack (the slack lets a cut still land on a cheap boundary).
+pub(crate) const BALANCE_SLACK: [f32; 4] = [0.1, 0.2, 0.3, 0.45];
 /// Largest page side PDF viewers accept (200 inches).
 pub(crate) const MAX_SIDE: f32 = 14400.0;
 

@@ -17,7 +17,7 @@ use crate::image::ImageSource;
 use crate::ir::{Cmd, Color, Dash, FontSpec, HAlign, Page, Paragraph, Stroke, TextBox, TextDir, TextSpan, VAlign};
 use crate::numfmt::format_general;
 use crate::text::layout_paragraph;
-use crate::sheet_rules::{settings_for, CellRange, SheetReport};
+use crate::sheet_rules::{settings_for, CellRange, PageReport, SheetReport};
 use crate::{EmitFn, Options, ParseCtl, SheetLayout};
 use layout::Split;
 
@@ -64,6 +64,8 @@ struct Plan {
     gridlines: bool,
     /// What was done with the sheet (see [`SheetReport::pattern`]).
     pattern: &'static str,
+    /// Typical text size of the sheet before zooming (automatic layouts; 0 = not measured).
+    base_font: f32,
 }
 
 /// Effective settings of one sheet: the global options with the matching per-sheet rules applied.
@@ -456,8 +458,10 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, cfg: &SheetCf
     let title_w = title_cols.map(|t| (g.colx[t.1 as usize + 1] - g.colx[t.0 as usize]) as f32).unwrap_or(0.0);
 
     let mut sizing: Option<layout::Sizing> = None;
+    let mut base_font = 0.0f32;
     if auto {
         let base = base_font_size(wb, &data, &drawings, &areas[0]);
+        base_font = base;
         let sz = layout::choose(layout_mode, total_w, total_h, base, cfg.min_font, (title_h, title_w), opts.max_page_side);
         (g.page_w, g.page_h, g.m, g.scale, g.header_footer) = (sz.page_w, sz.page_h, sz.margins, sz.scale, sz.header_footer);
         if sz.split == Split::None {
@@ -564,8 +568,9 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, cfg: &SheetCf
                 }
                 let lo_c = marks.iter().map(|m| m.0).min().unwrap_or(a.c1);
                 let hi_c = marks.iter().map(|m| m.1).max().unwrap_or(a.c2);
-                for cs in layout::smart_slices(lo_c, hi_c, &g.colw, avail_w, title_cols, title_w, &data.col_breaks, &cc, avail_w * overlap) {
-                    // Keep a page only if something starts or lies in its new (non-overlapping) part.
+                let band_cuts = FlowBand { colw: &g.colw, colx: &g.colx, breaks: &data.col_breaks, cost: &cc, avail: avail_w, overlap, title: title_cols, title_w };
+                for cs in band_cuts.slices(lo_c, hi_c) {
+                    // Pages in a gap of the drawing (nothing on them, not even in the overlap) are left out.
                     if marks.iter().any(|m| m.1 >= cs.0 && m.0 <= cs.1) && g.colx[cs.1 as usize + 1] > g.colx[cs.0 as usize] {
                         pages.push(PageDef { r1: band.0, r2: band.1, c1: cs.0, c2: cs.1 });
                     }
@@ -644,7 +649,74 @@ fn build_plan(wb: &Wb, si: u32, ctx: &mut FontCtx, opts: &Options, cfg: &SheetCf
         (_, Some(Split::Both)) => "grid",
         _ => "one-page",
     };
-    Some(Plan { si, data: data.clone(), g, pages, title_rows, title_cols, merge_of, drawings, gridlines, pattern })
+    Some(Plan { si, data: data.clone(), g, pages, title_rows, title_cols, merge_of, drawings, gridlines, pattern, base_font })
+}
+
+/// Column cuts of one band of rows of a diagram (see [`FlowBand::slices`]).
+struct FlowBand<'a> {
+    colw: &'a [f32],
+    colx: &'a [f64],
+    breaks: &'a [u32],
+    cost: &'a [f32],
+    /// Usable page width in sheet points.
+    avail: f32,
+    /// Overlap between neighbouring pages, share of the page width.
+    overlap: f32,
+    title: Option<(u32, u32)>,
+    title_w: f32,
+}
+
+impl FlowBand<'_> {
+    fn width(&self, c1: u32, c2: u32) -> f32 {
+        (self.colx[c2 as usize + 1] - self.colx[c1 as usize]).max(0.0) as f32
+    }
+
+    fn cut(&self, lo: u32, hi: u32, lim: f32) -> Vec<(u32, u32)> {
+        layout::smart_slices(lo, hi, self.colw, lim, self.title, self.title_w, self.breaks, self.cost, self.avail * self.overlap)
+    }
+
+    /// Thin pages among `cuts`: the new part (what the page before did not show) is narrower
+    /// than [`layout::THIN_FILL`] of the usable width.
+    fn thin(&self, cuts: &[(u32, u32)]) -> usize {
+        if cuts.len() < 2 {
+            return 0;
+        }
+        let mut n = 0;
+        for (i, c) in cuts.iter().enumerate() {
+            let from = if i > 0 && cuts[i - 1].1 >= c.0 { cuts[i - 1].1 + 1 } else { c.0 };
+            let w = if from > c.1 { 0.0 } else { self.width(from, c.1) };
+            n += (w < self.avail * layout::THIN_FILL) as usize;
+        }
+        n
+    }
+
+    /// Cuts for the columns `lo..=hi`. Pages are first filled from the left (each ending at a
+    /// cheap boundary). Filling leaves the remainder on the last page, which can be a sliver
+    /// with one or two boxes; then the same number of pages is cut again aiming at equal widths
+    /// (plus some slack so cuts can still land between shapes), and the try with the fewest thin
+    /// pages wins. The overlap between pages stays as it was, so nothing is cut off.
+    fn slices(&self, lo: u32, hi: u32) -> Vec<(u32, u32)> {
+        let first = self.cut(lo, hi, self.avail);
+        let mut best = (self.thin(&first), first);
+        if best.0 == 0 {
+            return best.1;
+        }
+        let n = best.1.len();
+        let o = self.avail * self.overlap;
+        let even = (self.width(lo, hi) + (n as f32 - 1.0) * o) / n as f32;
+        for slack in layout::BALANCE_SLACK {
+            let lim = (even * (1.0 + slack)).min(self.avail);
+            let cuts = self.cut(lo, hi, lim);
+            let thin = self.thin(&cuts);
+            if cuts.len() <= n && thin < best.0 {
+                best = (thin, cuts);
+                if thin == 0 {
+                    break;
+                }
+            }
+        }
+        best.1
+    }
 }
 
 /// A sheet that is mostly shapes (a flow chart, an org chart, a layout sketch) rather than a table:
@@ -1362,11 +1434,12 @@ fn render_page(wb: &Wb, plan: &Plan, pd: &PageDef, ctx: &mut FontCtx, page_no: u
     let avail_w = g.page_w - g.m[0] - g.m[1];
     let avail_h = g.page_h - g.m[2] - g.m[3];
     let ps = &data.page;
-    let free_w = (avail_w - ax.total * g.scale).max(0.0);
+    let scale = g.scale;
+    let free_w = (avail_w - ax.total * scale).max(0.0);
     let ox = g.m[0] + if g.h_center { free_w * 0.5 } else if ax.rtl { free_w } else { 0.0 };
-    let oy = g.m[2] + if g.v_center { ((avail_h - ay.total * g.scale) * 0.5).max(0.0) } else { 0.0 };
-    cmds.push(Cmd::PushTransform([g.scale, 0.0, 0.0, g.scale, ox, oy]));
-    cmds.push(Cmd::PushClip { x: -1.0, y: -1.0, w: ax.total.min(avail_w / g.scale + 0.5) + 2.0, h: ay.total.min(avail_h / g.scale + 0.5) + 2.0 });
+    let oy = g.m[2] + if g.v_center { ((avail_h - ay.total * scale) * 0.5).max(0.0) } else { 0.0 };
+    cmds.push(Cmd::PushTransform([scale, 0.0, 0.0, scale, ox, oy]));
+    cmds.push(Cmd::PushClip { x: -1.0, y: -1.0, w: ax.total.min(avail_w / scale + 0.5) + 2.0, h: ay.total.min(avail_h / scale + 0.5) + 2.0 });
 
     // Row lookups for this page.
     let rows: Vec<Option<&Row>> = ay.num.iter().zip(&ay.size).map(|(n, h)| if *h > 0.0 { data.find_row(*n) } else { None }).collect();
@@ -1780,7 +1853,7 @@ pub(crate) fn describe_workbook(wb: &Wb, ctx: &mut FontCtx, opts: &Options) -> V
     for si in 0..wb.sheets.len() as u32 {
         let info = &wb.sheets[si as usize];
         let cfg = sheet_cfg(wb, si, opts);
-        let mut rep = SheetReport { index: si + 1, name: info.name.clone(), hidden: !info.visible, layout: cfg.layout, pattern: "skipped", repeat_rows: None, repeat_cols: None, pages: Vec::new() };
+        let mut rep = SheetReport { index: si + 1, name: info.name.clone(), hidden: !info.visible, layout: cfg.layout, pattern: "skipped", repeat_rows: None, repeat_cols: None, pages: Vec::new(), thin_pages: 0, text_pt: None };
         if info.visible && !cfg.skip {
             match build_plan(wb, si, ctx, opts, &cfg, &mut images) {
                 Some(p) => {
@@ -1790,9 +1863,29 @@ pub(crate) fn describe_workbook(wb: &Wb, ctx: &mut FontCtx, opts: &Options) -> V
                     let by_cols = matches!(p.pattern, "columns" | "grid" | "print" | "content");
                     rep.repeat_rows = p.title_rows.filter(|_| by_rows);
                     rep.repeat_cols = p.title_cols.filter(|_| by_cols);
+                    let avail = (p.g.page_w - p.g.m[0] - p.g.m[1]).max(1.0);
+                    let mut prev: Option<&PageDef> = None;
+                    let mut band_pages = std::collections::HashMap::<(u32, u32), usize>::new();
+                    for pd in &p.pages {
+                        *band_pages.entry((pd.r1, pd.r2)).or_default() += 1;
+                    }
                     for pd in &p.pages {
                         page += 1;
-                        rep.pages.push((page, CellRange { r1: pd.r1, c1: pd.c1, r2: pd.r2, c2: pd.c2 }));
+                        // New part of the page: what the previous page of the same band did not show.
+                        let from = match prev {
+                            Some(q) if (q.r1, q.r2) == (pd.r1, pd.r2) && q.c2 >= pd.c1 && q.c1 <= pd.c1 => (q.c2 + 1).min(pd.c2 + 1),
+                            _ => pd.c1,
+                        };
+                        let new_w = (p.g.colx[pd.c2 as usize + 1] - p.g.colx[from as usize]).max(0.0) as f32;
+                        let fill = new_w * p.g.scale / avail;
+                        let thin = band_pages[&(pd.r1, pd.r2)] > 1 && fill < layout::THIN_FILL;
+                        rep.thin_pages += thin as usize;
+                        if p.base_font > 0.0 {
+                            let t = p.base_font * p.g.scale;
+                            rep.text_pt = Some(rep.text_pt.map_or(t, |x: f32| x.min(t)));
+                        }
+                        rep.pages.push(PageReport { page, range: CellRange { r1: pd.r1, c1: pd.c1, r2: pd.r2, c2: pd.c2 }, fill, scale: p.g.scale, thin });
+                        prev = Some(pd);
                     }
                 }
                 None => rep.pattern = "empty",

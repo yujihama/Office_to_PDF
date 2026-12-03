@@ -148,7 +148,7 @@ AI に読ませる・画面に表示するといった用途向けに、割り�
 | `content` | 縮小せず、中身の大きさそのままのページにする（とても大きいときだけ分割） | 大きなフロー図を拡大して見る、画像化 |
 | `rows` | **縦長の表**向け。列はすべて 1 ページの幅に収め、行だけで分割。見出し行を毎ページに付ける | 明細・一覧・ログ |
 | `columns` | **横長の表**向け。行はすべて 1 ページの高さに収め、列だけで分割。左端の列を毎ページに付ける | 工程表・ガントチャート・カレンダー |
-| `flow` | **フロー図**向け。読める大きさのタイルに分け、隣のページと少し（既定 10%）重ねる。図形のすき間で切り、帯ごとに図形のある所だけを出力 | フロー図・業務図・組織図 |
+| `flow` | **フロー図**向け。読める大きさのタイルに分け、隣のページと少し（既定 10%）重ねる。図形のすき間で切り、帯ごとに図形のある所だけを出力。端に箱が 1〜2 個だけの細いページが残るときは、同じページ数のまま幅をそろえて切り直す | フロー図・業務図・組織図 |
 
 `auto` の分割の仕方：
 
@@ -195,12 +195,15 @@ AI に画像を読ませるときに「この画像は〇〇シートの A41:F80
 ```json
 [{"input": "book.xlsx", "sheets": [
   {"index": 1, "name": "一覧", "hidden": false, "layout": "auto", "pattern": "rows",
-   "repeat_rows": "1:1", "repeat_cols": null,
-   "pages": [{"page": 1, "range": "A1:F45"}, {"page": 2, "range": "A46:F92"}]}
+   "repeat_rows": "1:1", "repeat_cols": null, "thin_pages": 0, "text_pt": 10.0,
+   "pages": [{"page": 1, "range": "A1:F45", "fill": 0.97, "scale": 0.91, "thin": false},
+             {"page": 2, "range": "A46:F92", "fill": 0.97, "scale": 0.91, "thin": false}]}
 ]}]
 ```
 
 `pattern` は実際に行われた切り方です（`rows` / `columns` / `grid`（縦横に分割）/ `flow` / `one-page` / `content` / `print` / `skipped` / `empty`）。
+`text_pt` は縮小後の代表的な文字の大きさ（ポイント）、`scale` は縮小率です。
+`fill` はそのページで新しく見える部分（隣のページとの重なりを除く）の幅が、使える幅に占める割合で、横に複数ページに分かれた所で 0.35 未満のページを `thin`（細いページ）として `thin_pages` に数えます。
 
 ```bash
 ./target/release/officelite-pdf flow.xlsx -o flow.pdf --sheet-layout auto

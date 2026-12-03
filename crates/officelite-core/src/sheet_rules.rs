@@ -256,8 +256,31 @@ pub struct SheetReport {
     pub pattern: &'static str,
     pub repeat_rows: Option<(u32, u32)>,
     pub repeat_cols: Option<(u32, u32)>,
-    /// One entry per output page: (page number in the output, 1-based; cell range on that page).
-    pub pages: Vec<(usize, CellRange)>,
+    /// One entry per output page.
+    pub pages: Vec<PageReport>,
+    /// Pages whose new part (what the previous page of the same band did not show) is narrower
+    /// than [`THIN_FILL`] of the usable page width, in bands split into several pages.
+    pub thin_pages: usize,
+    /// Smallest typical text size on the pages after zooming, in points (automatic layouts).
+    pub text_pt: Option<f32>,
+}
+
+/// A page whose new part is narrower than this share of the usable width counts as thin.
+pub const THIN_FILL: f32 = 0.35;
+
+/// One output page of a sheet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageReport {
+    /// Page number in the output, 1-based.
+    pub page: usize,
+    /// Cells on the page (excluding repeated headings).
+    pub range: CellRange,
+    /// Width of the new part of the page as a share of the usable page width.
+    pub fill: f32,
+    /// Zoom of the page.
+    pub scale: f32,
+    /// The page counts as thin (see [`SheetReport::thin_pages`]).
+    pub thin: bool,
 }
 
 fn json_str(s: &str, out: &mut String) {
@@ -285,12 +308,13 @@ pub fn reports_to_json(reports: &[SheetReport]) -> String {
         o.push_str(&format!(",\"hidden\":{},\"layout\":\"{}\",\"pattern\":\"{}\"", r.hidden, r.layout.as_str(), r.pattern));
         let rows = r.repeat_rows.map(|t| format!("\"{}:{}\"", t.0, t.1)).unwrap_or_else(|| "null".into());
         let cols = r.repeat_cols.map(|t| format!("\"{}:{}\"", col_letters(t.0), col_letters(t.1))).unwrap_or_else(|| "null".into());
-        o.push_str(&format!(",\"repeat_rows\":{},\"repeat_cols\":{},\"pages\":[", rows, cols));
-        for (j, (n, rg)) in r.pages.iter().enumerate() {
+        let text = r.text_pt.map(|t| format!("{:.1}", t)).unwrap_or_else(|| "null".into());
+        o.push_str(&format!(",\"repeat_rows\":{},\"repeat_cols\":{},\"thin_pages\":{},\"text_pt\":{},\"pages\":[", rows, cols, r.thin_pages, text));
+        for (j, pg) in r.pages.iter().enumerate() {
             if j > 0 {
                 o.push(',');
             }
-            o.push_str(&format!("{{\"page\":{},\"range\":\"{}\"}}", n, rg.to_a1()));
+            o.push_str(&format!("{{\"page\":{},\"range\":\"{}\",\"fill\":{:.2},\"scale\":{:.2},\"thin\":{}}}", pg.page, pg.range.to_a1(), pg.fill, pg.scale, pg.thin));
         }
         o.push_str("]}");
     }
@@ -345,7 +369,8 @@ mod tests {
 
     #[test]
     fn json() {
-        let r = SheetReport { index: 1, name: "a\"b".into(), hidden: false, layout: SheetLayout::Auto, pattern: "rows", repeat_rows: Some((1, 1)), repeat_cols: None, pages: vec![(1, CellRange { r1: 1, c1: 1, r2: 40, c2: 5 })] };
-        assert_eq!(reports_to_json(&[r]), r#"[{"index":1,"name":"a\"b","hidden":false,"layout":"auto","pattern":"rows","repeat_rows":"1:1","repeat_cols":null,"pages":[{"page":1,"range":"A1:E40"}]}]"#);
+        let page = PageReport { page: 1, range: CellRange { r1: 1, c1: 1, r2: 40, c2: 5 }, fill: 0.5, scale: 1.0, thin: false };
+        let r = SheetReport { index: 1, name: "a\"b".into(), hidden: false, layout: SheetLayout::Auto, pattern: "rows", repeat_rows: Some((1, 1)), repeat_cols: None, pages: vec![page], thin_pages: 0, text_pt: Some(11.0) };
+        assert_eq!(reports_to_json(&[r]), r#"[{"index":1,"name":"a\"b","hidden":false,"layout":"auto","pattern":"rows","repeat_rows":"1:1","repeat_cols":null,"thin_pages":0,"text_pt":11.0,"pages":[{"page":1,"range":"A1:E40","fill":0.50,"scale":1.00,"thin":false}]}]"#);
     }
 }

@@ -696,24 +696,24 @@ fn per_sheet_rules_and_descriptions() {
     assert_eq!(r.repeat_rows, Some((1, 1)));
     assert_eq!(r.pages.len(), pages);
     assert!(pages > 3);
-    for (i, (n, rg)) in r.pages.iter().enumerate() {
-        assert_eq!(*n, i + 1);
-        assert_eq!((rg.c1, rg.c2), (1, 6), "every page shows all columns");
+    for (i, pg) in r.pages.iter().enumerate() {
+        assert_eq!(pg.page, i + 1);
+        assert_eq!((pg.range.c1, pg.range.c2), (1, 6), "every page shows all columns");
     }
     for w in r.pages.windows(2) {
-        assert_eq!(w[0].1.r2 + 1, w[1].1.r1, "rows follow on without gaps or repeats");
+        assert_eq!(w[0].range.r2 + 1, w[1].range.r1, "rows follow on without gaps or repeats");
     }
 
     // A chosen range on one page.
     let (r, pages) = describe(&long, &["T:range=A1:C50,layout=one-page"]);
-    assert_eq!((pages, r.pages[0].1.to_a1()), (1, "A1:C50".to_string()));
+    assert_eq!((pages, r.pages[0].range.to_a1()), (1, "A1:C50".to_string()));
 
     // Overlapping tiles: each page starts before the previous one ends.
     let (r, _) = describe(&long, &["*:layout=flow", "T:overlap=20%"]);
     assert_eq!(r.pattern, "flow");
     assert!(r.pages.len() > 2);
     for w in r.pages.windows(2) {
-        assert!(w[1].1.r1 <= w[0].1.r2 && w[1].1.r2 > w[0].1.r2, "{:?}", r.pages);
+        assert!(w[1].range.r1 <= w[0].range.r2 && w[1].range.r2 > w[0].range.r2, "{:?}", r.pages);
     }
 
     // Wide table: split by columns only, the key column repeated.
@@ -722,9 +722,70 @@ fn per_sheet_rules_and_descriptions() {
     assert_eq!(r.pattern, "columns");
     assert_eq!(r.repeat_cols, Some((1, 1)));
     assert!(pages >= 2 && r.pages.len() == pages);
-    assert!(r.pages.iter().all(|(_, rg)| rg.r1 == 1 && rg.r2 == 31), "every page shows all rows");
+    assert!(r.pages.iter().all(|pg| pg.range.r1 == 1 && pg.range.r2 == 31), "every page shows all rows");
 
     // Skipped sheets produce no pages (the document becomes one blank page, as when empty).
     let (r, _) = describe(&long, &["T:skip"]);
     assert_eq!((r.pattern, r.pages.len()), ("skipped", 0));
+}
+
+/// A diagram of labelled boxes on a regular grid: `cols` x `rows` boxes, each two columns wide and
+/// three rows high, with a free column / three free rows between them.
+fn box_grid_xlsx(cols: u32, rows: u32) -> Vec<u8> {
+    let ct = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>"#;
+    let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+    let wb = br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Flow" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let wb_rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let sheet = br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData/><drawing r:id="rId1"/></worksheet>"#;
+    let sheet_rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#;
+    let mut d = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#);
+    let mut id = 2;
+    for j in 0..rows {
+        for k in 0..cols {
+            let (c, r) = (3 * k, 6 * j + 1);
+            d.push_str(&format!(r#"<xdr:twoCellAnchor><xdr:from><xdr:col>{c}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{r}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>{c2}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{r2}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="{id}" name="b{id}"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1219200" cy="571500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="DDEEFF"/></a:solidFill><a:ln w="9525"><a:solidFill><a:srgbClr val="335577"/></a:solidFill></a:ln></xdr:spPr><xdr:txBody><a:bodyPr anchor="ctr"/><a:p><a:r><a:rPr sz="1000"/><a:t>Step {id}</a:t></a:r></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:twoCellAnchor>"#, c2 = c + 2, r2 = r + 3));
+            id += 1;
+        }
+    }
+    d.push_str("</xdr:wsDr>");
+    make_zip(&[
+        ("[Content_Types].xml", ct, 8),
+        ("_rels/.rels", rels, 8),
+        ("xl/workbook.xml", wb, 8),
+        ("xl/_rels/workbook.xml.rels", wb_rels, 8),
+        ("xl/worksheets/sheet1.xml", sheet, 8),
+        ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels, 8),
+        ("xl/drawings/drawing1.xml", d.as_bytes(), 8),
+    ])
+}
+
+#[test]
+fn diagram_tiles_have_no_thin_pages_and_cut_no_box() {
+    if ctx().is_none() {
+        return;
+    }
+    let opts = officelite_core::Options { sheet_layout: officelite_core::SheetLayout::Flow, ..Default::default() };
+    let conv = officelite_core::Converter::new(opts);
+    // Widths from just over one page to several pages, so the last page of a band would often
+    // hold only a sliver of boxes if pages were simply filled from the left.
+    for cols in 8..=30 {
+        let data = box_grid_xlsx(cols, 12);
+        let rep = conv.describe_sheets(&data, Some("flow.xlsx"), None).expect("describes").remove(0);
+        assert_eq!(rep.pattern, "flow");
+        assert_eq!(rep.thin_pages, 0, "{} box columns: {:?}", cols, rep.pages.iter().map(|p| (p.range.to_a1(), p.fill)).collect::<Vec<_>>());
+        assert!(rep.text_pt.unwrap() >= 6.99, "text stays readable: {:?}", rep.text_pt);
+        // Every box (columns 3k+1..3k+2, rows 6j+2..6j+4) is whole on at least one page.
+        for j in 0..12u32 {
+            for k in 0..cols {
+                let (c1, c2, r1, r2) = (3 * k + 1, 3 * k + 2, 6 * j + 2, 6 * j + 4);
+                assert!(
+                    rep.pages.iter().any(|p| p.range.c1 <= c1 && p.range.c2 >= c2 && p.range.r1 <= r1 && p.range.r2 >= r2),
+                    "{} box columns: box at column {} row {} is cut on every page",
+                    cols,
+                    c1,
+                    r1
+                );
+            }
+        }
+    }
 }
