@@ -1,0 +1,18 @@
+[package]
+name = "officelite-cli"
+description = "Command line Office (docx/xlsx/pptx) to PDF converter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "officelite-pdf"
+path = "src/main.rs"
+
+[features]
+default = ["libdeflate"]
+# See officelite-core: libdeflate (C) for speed; disable for a pure-Rust build.
+libdeflate = ["officelite-core/libdeflate"]
+
+[dependencies]
+officelite-core = { path = "../officelite-core", default-features = false }

@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["crates/officelite-core", "crates/officelite-cli", "crates/officelite-py", "crates/officelite-wasm"]
+# `cargo build` builds the engine and the CLI; the Python extension is built by maturin.
+default-members = ["crates/officelite-core", "crates/officelite-cli"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+repository = "https://example.invalid/officelite-pdf"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+debug = false
+
+[profile.dev]
+opt-level = 1
