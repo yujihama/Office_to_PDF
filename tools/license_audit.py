@@ -21,6 +21,36 @@ ALLOWED = {"MIT", "Apache-2.0"}
 # Permissive data licence for Unicode tables (see module docstring).
 DATA_EXCEPTIONS = {"Unicode-3.0"}
 
+
+PYTHON_FALLBACK_NOTICE = """
+## Optional Pure-Python Streaming Fallback & Font Governance
+
+When installed with the compiled Rust native engine (`officelite_pdf._native`), `officelite-pdf` has
+**zero runtime Python package dependencies** (`dependencies = []`).
+
+When installing the optional Pure-Python streaming fallback extras (`pip install "officelite-pdf[python]"`
+or `pip install "officelite-pdf[strict-permissive]"` for environments without a native wheel), the
+following permissive third-party Python packages are used (with zero `python-docx`, `openpyxl`,
+`python-pptx`, or `XlsxWriter` runtime dependencies):
+
+| Package | Extra | Licence (SPDX) | Bundled Native Library & Commercial Redistribution Notes |
+| :-- | :-- | :-- | :-- |
+| `lxml` | `python`, `strict-permissive`, `cairo` | `BSD-3-Clause` | Bundles `libxml2` and `libxslt` (`MIT`). |
+| `Pillow` | `python`, `strict-permissive`, `cairo` | `MIT-CMU` | Binary wheels bundle `libfreetype` (**FreeType License / FTL**), `libjpeg-turbo` (**IJG + BSD-3-Clause**), `libpng` (`Libpng`), `zlib` (`Zlib`), and `libwebp` (`BSD-3-Clause`). Include standard FreeType and Independent JPEG Group attributions when redistributing binary containers. |
+| `reportlab` | `python`, `strict-permissive` | `BSD-3-Clause` | `[strict-permissive]` pins `reportlab>=4.4.2,<6.0`, which uses `charset-normalizer` (`MIT`) and eliminates legacy `chardet<7.0` (`LGPL-2.1`). |
+| `charset-normalizer` | `python`, `strict-permissive` | `MIT` | Permissive Unicode encoding detection. |
+| `pycairo` / `libcairo` | `cairo` (optional) | `LGPL-2.1-only OR MPL-1.1` | Optional vector backend; commercial distributors may elect **MPL-1.1** (Section 3.6 *Larger Works*), or disable Cairo at runtime via `license_policy="permissive_only"`. |
+| `fastapi`, `uvicorn`, `python-multipart` | `server` (optional) | `MIT` / `BSD-3-Clause` / `Apache-2.0` | Optional REST microservice wrapper. |
+
+### Font Embedding Governance (`OS/2.fsType`)
+
+Both the Rust native engine (`crates/officelite-core/src/fonts.rs`) and the Pure-Python fallback
+engine (`src/officelite_pdf/font_guard.py`) inspect binary OpenType/TrueType `OS/2.fsType` permission
+flags before embedding fonts into PDFs, automatically rejecting `0x0002` (Restricted License Embedding),
+`0x0100` (No subsetting), and `0x0200` (Bitmap embedding only), and prioritizing SIL Open Font License 1.1
+(`Noto Sans/Serif CJK`) and IPA Font License v1.0 (`IPAexGothic` / `IPAexMincho`) fonts.
+"""
+
 UNICODE_LICENSE = """UNICODE LICENSE V3
 
 COPYRIGHT AND PERMISSION NOTICE
@@ -158,6 +188,7 @@ def main() -> int:
         ]
         lines += [f"- {n} (`{l}`)" for n, l in exceptions]
         lines += ["", "```text", UNICODE_LICENSE.rstrip(), "```"]
+    lines += ["", PYTHON_FALLBACK_NOTICE.strip()]
     text = "\n".join(lines) + "\n"
     if "--write" in sys.argv:
         path = sys.argv[sys.argv.index("--write") + 1]
