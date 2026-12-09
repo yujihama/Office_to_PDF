@@ -451,6 +451,22 @@ v0.1 の説明には「LibreOffice の 27 倍速い」とありましたが、�
 
 ---
 
+## ハイブリッド構成（Pure-Python フォールバック）と商用フォント統制
+
+通常は高速な **Rust ネイティブエンジン（`officelite_pdf._native`）** が既定（`backend="auto"`）で動作し、実行時の Python 外部依存パッケージはゼロです。一方で、Rust ツールチェーンや事前ビルド済みネイティブ Wheel が利用できない環境（ソースコード直接配置など）や、明示的に Python バックエンドを指定したい用途に向けて、**`python-docx` / `openpyxl` / `python-pptx` 非依存の Pure-Python ストリーミング変換エンジン**を同梱しています。
+
+- **`backend="auto"`（既定）**: `_native` がビルド済みなら Rust エンジンを使用し、未ビルド環境では自動的に Pure-Python ストリーミングエンジン（`[python]` / `[strict-permissive]` / `[cairo]`）へフォールバックします。
+- **`backend="native"` / `"python"` / `"reportlab"` / `"cairo"`**: 任意のエンジン・バックエンドを明示指定できます。
+- **商用フォント `OS/2.fsType` バイナリ統制**: Rust コア（`crates/officelite-core/src/fonts.rs`）および Python 層（`src/officelite_pdf/font_guard.py`）の双方で SFNT/TTC の `OS/2.fsType` 埋め込み権限ビットを直接検証し、`0x0002`（Restricted License Embedding）・`0x0100`（サブセット禁止）・`0x0200`（ビットマップ限定）フォントの無言 PDF 埋め込みを自動拒否します。`strict_commercial_fonts=True` および `license_policy="permissive_only"` により、SIL OFL 1.1（`Noto CJK`）/ IPA（`IPAex`）フォントおよび純 MIT/BSD/Apache-2.0 ランタイムのみに厳格制限することも可能です。
+
+```bash
+# Rust 拡張なしで Pure-Python フォールバックのみを使う場合（LGPL 依存ゼロ構成）
+pip install --no-build-isolation --no-deps .
+pip install "lxml>=4.9.0" "Pillow>=10.0.0" "reportlab>=4.4.2,<6.0" "charset-normalizer>=3.0.0"
+```
+
+---
+
 ## 中身の構成
 
 ```
@@ -470,7 +486,7 @@ crates/officelite-cli/    コマンド（officelite-pdf）
 crates/officelite-py/     Python 用の接続部分
 crates/officelite-wasm/   ブラウザ（WebAssembly）用の接続部分
 demo/                     ブラウザで動くデモ画面と組み立て手順
-src/officelite_pdf/       Python パッケージ（API・並行処理・コマンド）
+src/officelite_pdf/       Python パッケージ（API・並行処理・CLI・Pure-Python フォールバック・font_guard / safe_zip）
 tests/                    自動テスト
 benchmarks/               LibreOffice との比較計測
 tools/license_audit.py    ライセンスの自動検査

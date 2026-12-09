@@ -216,14 +216,42 @@ fn scan_file(path: &Path) -> Vec<Scanned> {
     scan_data(&map, path, None)
 }
 
+/// Check OpenType `OS/2.fsType` permissions so restricted fonts (`0x0002` Restricted License
+/// Embedding, `0x0100` No subsetting, `0x0200` Bitmap-only) are never silently embedded into PDFs.
+pub fn is_embeddable_os2_fstype_bits(fs_type: u16) -> bool {
+    // Bit 8 (0x0100): No subsetting (our PDF writer always subsets);
+    // Bit 9 (0x0200): Bitmap embedding only.
+    if (fs_type & 0x0300) != 0 {
+        return false;
+    }
+    let perm = fs_type & 0x000F;
+    // Bit 1 (0x0002): Restricted License Embedding; permitted under OpenType v3+ only if
+    // a less-restrictive Preview & Print (0x0004) or Editable (0x0008) bit is also set.
+    if (perm & 0x0002) != 0 && (perm & 0x000C) == 0 {
+        return false;
+    }
+    true
+}
+
+fn is_embeddable_os2_fstype(face: &ttf_parser::Face<'_>) -> bool {
+    let Some(os2) = face.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2")) else {
+        return true;
+    };
+    if os2.len() < 10 {
+        return true;
+    }
+    is_embeddable_os2_fstype_bits(u16::from_be_bytes([os2[8], os2[9]]))
+}
+
 fn scan_data(map: &[u8], path: &Path, data: Option<&'static [u8]>) -> Vec<Scanned> {
     let mut out = Vec::new();
     let n = ttf_parser::fonts_in_collection(map).unwrap_or(1);
     for index in 0..n {
         let Ok(face) = ttf_parser::Face::parse(map, index) else { continue };
         let t = face.tables();
-        // Only outline fonts the PDF subsetter can embed (no bitmap-only / CFF2 fonts).
-        if t.glyf.is_none() && t.cff.is_none() {
+        // Only outline fonts the PDF subsetter can embed (no bitmap-only / CFF2 fonts),
+        // and never embed fonts whose OpenType OS/2.fsType prohibits subsetting/embedding.
+        if (t.glyf.is_none() && t.cff.is_none()) || !is_embeddable_os2_fstype(&face) {
             continue;
         }
         let mut families: Vec<String> = Vec::new();
@@ -295,7 +323,7 @@ fn scan_files(files: &[PathBuf]) -> Vec<Scanned> {
     }
 }
 
-const FONT_CACHE_MAGIC: &str = "officelite-fontcache-v2";
+const FONT_CACHE_MAGIC: &str = "officelite-fontcache-v3";
 
 /// Location of the font index cache, or `None` when caching is disabled / impossible.
 /// `OFFICELITE_FONT_CACHE=off` disables it; any other value is used as the cache file path.
@@ -822,6 +850,11 @@ const CJK_SANS: &[&str] = &[
     "ipaゴシック",
     "ipapgothic",
     "ipa pゴシック",
+    "takaogothic",
+    "vl gothic",
+    "vl ゴシック",
+    "m+ 1p",
+    "biz udgothic",
     "yu gothic",
     "游ゴシック",
     "meiryo",
@@ -831,11 +864,6 @@ const CJK_SANS: &[&str] = &[
     "ヒラギノ角ゴ pron",
     "ms gothic",
     "ms ゴシック",
-    "biz udgothic",
-    "takaogothic",
-    "vl gothic",
-    "vl ゴシック",
-    "m+ 1p",
     "noto sans cjk sc",
     "noto sans cjk tc",
     "noto sans cjk kr",
@@ -1209,5 +1237,21 @@ impl FontCtx {
             Some(f) => (f.ascent * spec.size, f.descent * spec.size, f.line_height * spec.size),
             None => (0.88 * spec.size, 0.12 * spec.size, 1.2 * spec.size),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_embeddable_os2_fstype_bits;
+
+    #[test]
+    fn os2_fstype_governance() {
+        assert!(is_embeddable_os2_fstype_bits(0x0000), "installable");
+        assert!(is_embeddable_os2_fstype_bits(0x0004), "preview & print");
+        assert!(is_embeddable_os2_fstype_bits(0x0008), "editable");
+        assert!(is_embeddable_os2_fstype_bits(0x0006), "OpenType v3 least-restrictive 0x0002|0x0004");
+        assert!(!is_embeddable_os2_fstype_bits(0x0002), "restricted license embedding must be blocked");
+        assert!(!is_embeddable_os2_fstype_bits(0x0100), "no-subsetting must be blocked");
+        assert!(!is_embeddable_os2_fstype_bits(0x0200), "bitmap-only must be blocked");
     }
 }

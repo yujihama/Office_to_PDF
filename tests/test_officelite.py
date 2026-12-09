@@ -31,6 +31,7 @@ from pypdf import PdfReader
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(REPO_ROOT / 'src'))
 
 from officelite_pdf import (  # noqa: E402
     AsyncConverterPool,
@@ -49,7 +50,51 @@ from officelite_pdf import (  # noqa: E402
 from officelite_pdf.cli import main as cli_main  # noqa: E402
 from tests.sample_docs import build_sample_docx, build_sample_pptx, build_sample_xlsx  # noqa: E402,F401
 
+import struct
+import time
+
+from officelite_pdf import (
+    FontLicenseError,
+    OfficeSecurityError,
+    SecurityLimits,
+    assert_font_embeddable,
+    has_native_engine,
+    sanitize_pdf_content_disposition,
+    validate_ooxml_archive,
+)
+from officelite_pdf.backends.base import decompose_chart_to_primitives
+from officelite_pdf.formula_eval import SheetFormulaEvaluator
+from officelite_pdf.ir import (
+    ChartDataLabelIR,
+    ChartSeriesIR,
+    ColorRGBA,
+    DrawChart,
+    DrawImage,
+    DrawTextBox,
+    FontSpec,
+    PageIR,
+    TextParagraph,
+    TextSpan,
+)
+from officelite_pdf.ooxml_utils import apply_luminance_mod_off, classify_font_role, wrap_paragraph_runs
+
 NATIVE_BIN = REPO_ROOT / "target" / "release" / "officelite-pdf"
+
+
+def _patch_ttf_fstype(src_ttf: Path, dst_ttf: Path, new_fstype: int) -> None:
+    """Create a synthetic TTF copy with `OS/2.fsType` patched to `new_fstype` for license guard testing."""
+    data = bytearray(src_ttf.read_bytes())
+    num_tables = struct.unpack(">H", data[4:6])[0]
+    pos = 12
+    for _ in range(num_tables):
+        tag = bytes(data[pos : pos + 4])
+        _csum, off, length = struct.unpack(">III", data[pos + 4 : pos + 16])
+        if tag == b"OS/2" and length >= 10:
+            struct.pack_into(">H", data, off + 8, new_fstype)
+            dst_ttf.write_bytes(bytes(data))
+            return
+        pos += 16
+    raise RuntimeError("OS/2 table not found in sample TTF")
 
 
 def pdf_text(pdf: bytes | Path) -> str:
@@ -98,7 +143,10 @@ class OfficeLiteTestSuite(unittest.TestCase):
             out_pdf = self.root / f"{src.stem}_{fmt}.pdf"
             res = convert(src, out_pdf)
             self.assertEqual(res.format, fmt)
-            self.assertEqual(res.backend_used, "native")
+            if has_native_engine():
+                self.assertEqual(res.backend_used, "native")
+            else:
+                self.assertIn(res.backend_used, ("cairo", "reportlab"))
             self.assertGreaterEqual(res.pages, min_pages)
             self.assertEqual(out_pdf.stat().st_size, res.pdf_size_bytes)
             reader = PdfReader(str(out_pdf))
@@ -211,6 +259,7 @@ class OfficeLiteTestSuite(unittest.TestCase):
 
     # ------------------------------------------------------------------ languages
 
+    @unittest.skipUnless(has_native_engine(), "native Rust engine feature")
     def test_multilingual_document(self) -> None:
         families = " ".join(available_font_families())
         needed = {"arabic": "مرحبا", "hebrew": "שלום", "cjk": "中文报告", "dejavu": "Привет"}
@@ -327,6 +376,7 @@ class OfficeLiteTestSuite(unittest.TestCase):
         pdf = convert_bytes(self.pptx_path.read_bytes(), options=opts)
         self.assertEqual(len(PdfReader(BytesIO(pdf)).pages), 1)
 
+    @unittest.skipUnless(has_native_engine(), "native Rust engine feature")
     def test_compress_level_trades_size_for_cpu(self) -> None:
         raw = self.docx_path.read_bytes()
         stored = convert_bytes(raw, options=ConversionOptions(compress_level=0))
@@ -334,6 +384,7 @@ class OfficeLiteTestSuite(unittest.TestCase):
         self.assertLess(len(packed), len(stored))
         self.assertEqual(pdf_text(stored), pdf_text(packed))
 
+    @unittest.skipUnless(has_native_engine(), "native Rust engine feature")
     def test_sheet_fit_width_reduces_page_count_of_wide_sheets(self) -> None:
         wb = openpyxl.Workbook()
         ws = wb.active
@@ -347,6 +398,7 @@ class OfficeLiteTestSuite(unittest.TestCase):
         self.assertGreater(normal, 1, "30 default-width columns do not fit on one A4 page")
         self.assertEqual(fitted, 1)
 
+    @unittest.skipUnless(has_native_engine(), "native Rust engine feature")
     def test_sheet_layouts(self) -> None:
         # A bold header and 12 sections of 25 rows separated by blank rows.
         wb = openpyxl.Workbook()
@@ -380,6 +432,7 @@ class OfficeLiteTestSuite(unittest.TestCase):
         with self.assertRaises(ValueError):
             ConversionOptions(sheet_layout="nope")
 
+    @unittest.skipUnless(has_native_engine(), "native Rust engine feature")
     def test_sheet_options_and_description(self) -> None:
         wb = openpyxl.Workbook()
         ws = wb.active
@@ -498,7 +551,7 @@ class OfficeLiteTestSuite(unittest.TestCase):
         self.assertTrue((out_dir / "sample_docx.pdf").exists())
         self.assertTrue((out_dir / "sample_xlsx.pdf").exists())
 
-    @unittest.skipUnless(NATIVE_BIN.exists(), "native binary not built (cargo build --release)")
+    @unittest.skipUnless(NATIVE_BIN.exists() and has_native_engine(), "native binary/extension not built")
     def test_native_cli(self) -> None:
         in_dir = self.root / "native_in"
         (in_dir / "sub").mkdir(parents=True)
@@ -522,6 +575,254 @@ class OfficeLiteTestSuite(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("FAIL", proc.stderr)
         self.assertFalse((self.root / "bad_native.pdf").exists())
+
+
+    # ------------------------------------------------------------------ hybrid fallback, licensing & adversarial security (PR #2)
+
+    def test_automatic_pure_python_fallback_when_native_is_unavailable(self) -> None:
+        """When `officelite_pdf._native` AND `docx`/`openpyxl`/`pptx` are absent, `backend='auto'` seamlessly falls back to Pure-Python streaming."""
+        script = f"""
+import sys
+for mod in ("officelite_pdf._native", "docx", "openpyxl", "pptx", "xlsxwriter"):
+    sys.modules[mod] = None
+
+from officelite_pdf import ConversionOptions, convert, convert_bytes, convert_to_images, has_native_engine
+assert not has_native_engine(), "Expected _native to be blocked"
+
+for p in ({str(self.docx_path)!r}, {str(self.xlsx_path)!r}, {str(self.pptx_path)!r}):
+    res = convert(p, p + ".fallback.pdf", backend="auto")
+    assert res.backend_used in ("cairo", "reportlab"), res.backend_used
+    assert res.pages >= 1
+    rl_bytes = convert_bytes(open(p, "rb").read(), backend="reportlab")
+    assert rl_bytes.startswith(b"%PDF-")
+
+imgs = convert_to_images(open({str(self.pptx_path)!r}, "rb").read(), image_format="png", dpi=60)
+assert len(imgs) == 2 and imgs[0][:4] == bytes([137, 80, 78, 71])
+print("HYBRID_FALLBACK_OK")
+"""
+        env = {**os.environ, "PYTHONPATH": f"{REPO_ROOT / 'src'}{os.pathsep}{REPO_ROOT}"}
+        proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True)
+        self.assertIn("HYBRID_FALLBACK_OK", proc.stdout)
+
+    def test_zero_office_wrapper_runtime_imports(self) -> None:
+        """Prove `.docx`, `.xlsx`, and `.pptx` convert on explicit `reportlab` and `cairo` backends without `docx`/`openpyxl`/`pptx`."""
+        script = f"""
+import sys
+for mod in ("docx", "openpyxl", "pptx", "xlsxwriter"):
+    sys.modules[mod] = None
+from officelite_pdf import convert
+for p in ({str(self.docx_path)!r}, {str(self.xlsx_path)!r}, {str(self.pptx_path)!r}):
+    r_rl = convert(p, p + ".rl.pdf", backend="reportlab")
+    assert r_rl.backend_used == "reportlab" and r_rl.pages >= 1
+    try:
+        import cairo  # noqa: F401
+        r_ca = convert(p, p + ".ca.pdf", backend="cairo")
+        assert r_ca.backend_used == "cairo" and r_ca.pages >= 1
+    except ImportError:
+        pass
+print("ZERO_WRAPPER_OK")
+"""
+        env = {**os.environ, "PYTHONPATH": f"{REPO_ROOT / 'src'}{os.pathsep}{REPO_ROOT}"}
+        proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True)
+        self.assertIn("ZERO_WRAPPER_OK", proc.stdout)
+
+    def test_font_fstype_guard_blocks_restricted_fonts(self) -> None:
+        """Prove binary `OS/2.fsType` inspection blocks 0x0002 / 0x0200 / 0x0100 / strict-0x0004 across BOTH native and Python backends."""
+        cand_ttfs = list(Path("/usr/share/fonts").rglob("*.ttf"))
+        if not cand_ttfs:
+            self.skipTest("No system TTF found for fsType mutation test")
+        base_ttf = cand_ttfs[0]
+
+        for bad_flag in (0x0002, 0x0200, 0x0100):
+            bad_ttf = self.root / f"restricted_{bad_flag:04x}.ttf"
+            _patch_ttf_fstype(base_ttf, bad_ttf, bad_flag)
+            with self.assertRaises(FontLicenseError):
+                assert_font_embeddable(bad_ttf)
+            with self.assertRaises(FontLicenseError):
+                OfficeConverter(ConversionOptions(backend="auto", custom_ttf_path=str(bad_ttf)))
+            with self.assertRaises(FontLicenseError):
+                OfficeConverter(ConversionOptions(backend="reportlab", custom_ttf_path=str(bad_ttf)))
+
+        pp_ttf = self.root / "preview_print.ttf"
+        _patch_ttf_fstype(base_ttf, pp_ttf, 0x0004)
+        with self.assertRaises(FontLicenseError):
+            assert_font_embeddable(pp_ttf, strict_commercial_fonts=True)
+
+        meiryo_spoof = self.root / "Meiryo-Regular.ttf"
+        _patch_ttf_fstype(base_ttf, meiryo_spoof, 0x0000)
+        with self.assertRaises(FontLicenseError):
+            assert_font_embeddable(meiryo_spoof, strict_commercial_fonts=True)
+
+    def test_permissive_only_license_policy_and_strict_fonts(self) -> None:
+        # Within Python fallback (`backend="python"`), `permissive_only` forces `reportlab` and blocks `cairo`
+        conv_py = OfficeConverter(ConversionOptions(backend="python", license_policy="permissive_only"))
+        self.assertEqual(conv_py.backend_name, "reportlab")
+        # With `backend="auto"`, `permissive_only` selects `native` (all MIT/Apache-2.0) if built, else `reportlab`
+        conv_auto = OfficeConverter(ConversionOptions(backend="auto", license_policy="permissive_only"))
+        self.assertEqual(conv_auto.backend_name, "native" if has_native_engine() else "reportlab")
+        with self.assertRaises(PermissionError):
+            ConversionOptions(backend="cairo", license_policy="permissive_only")
+        res = convert(self.docx_path, self.root / "strict_rl.pdf", backend="reportlab", strict_commercial_fonts=True)
+        self.assertGreaterEqual(res.pages, 1)
+
+    def test_formula_adversarial_cycles_deep_chains_and_dos(self) -> None:
+        diamond = {**{(i, 1): f"=A{i + 1}+A{i + 1}" for i in range(1, 26)}, (26, 1): "=A1+1"}
+        ev_cyc = SheetFormulaEvaluator(
+            {"Cyc": {(1, 2): "=B1+1", (2, 2): "=C2+1", (2, 3): "=B2+1", (3, 2): 10, (4, 2): 20, (5, 2): "=SUM(B3:B5)", **diamond}},
+            {},
+        )
+        t0 = time.perf_counter()
+        self.assertEqual(ev_cyc.get_value("Cyc", 1, 2), "#CYCLE!")
+        self.assertEqual(ev_cyc.get_value("Cyc", 2, 2), "#CYCLE!")
+        self.assertEqual(ev_cyc.get_value("Cyc", 5, 2), "#CYCLE!")
+        self.assertEqual(ev_cyc.get_value("Cyc", 1, 1), "#CYCLE!")
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 100.0)
+
+        chain = {**{(i, 1): f"=A{i + 1}+1" for i in range(1, 2500)}, (2500, 1): 1}
+        self.assertEqual(SheetFormulaEvaluator({"Deep": chain}, {}).get_value("Deep", 1, 1), 2500)
+
+        rows_8k = {(r, 1): 1 for r in range(1, 8001)}
+        rows_8k[(8001, 1)] = "=SUM(A1:A8000)"
+        rows_8k[(8002, 1)] = "=SUM(B1:B1048576)"
+        ev_8k = SheetFormulaEvaluator({"Big": rows_8k}, {})
+        self.assertEqual(ev_8k.get_value("Big", 8001, 1), 8000)
+        self.assertEqual(ev_8k.get_value("Big", 8002, 1), 0)
+
+        ev_edge = SheetFormulaEvaluator(
+            {
+                "集計": {
+                    (1, 1): "=1e5+1",
+                    (5, 5): 999,
+                    (2, 1): "=部門別!A1*2",
+                    (3, 1): "='Q3 予算'!A1+5",
+                    (4, 1): "=Ghost!A1+10",
+                    (6, 1): 25,
+                    (6, 2): "=IF(A6>10, 100, 0) + IF(A6>20, 50, 0)",
+                    (7, 1): "=10/0",
+                    (8, 1): "=9^9^9",
+                    (8, 2): "=9^(9^9)",
+                    (9, 1): "abc",
+                    (9, 2): "=A9*1000000000",
+                },
+                "部門別": {(1, 1): 50},
+                "Q3 予算": {(1, 1): 45},
+            },
+            {},
+        )
+        self.assertEqual(ev_edge.get_value("集計", 1, 1), 100001)
+        self.assertEqual(ev_edge.get_value("集計", 2, 1), 100)
+        self.assertEqual(ev_edge.get_value("集計", 3, 1), 50)
+        self.assertEqual(ev_edge.get_value("集計", 4, 1), "#REF!")
+        self.assertEqual(ev_edge.get_value("集計", 6, 2), 150)
+        self.assertEqual(ev_edge.get_value("集計", 7, 1), "#DIV/0!")
+        self.assertAlmostEqual(ev_edge.get_value("集計", 8, 1), (9.0**9.0)**9.0, delta=1e65)
+        self.assertEqual(ev_edge.get_value("集計", 8, 2), "#NUM!")
+        self.assertEqual(ev_edge.get_value("集計", 9, 2), "#VALUE!")
+
+    def test_unicode_kinsoku_broken_rels_sparse_merge_and_pixel_rendering(self) -> None:
+        tinted = apply_luminance_mod_off(ColorRGBA(0.0, 0.2, 0.8, 1.0), tint=0.5)
+        self.assertAlmostEqual(tinted.r, 0.5, places=3)
+        self.assertAlmostEqual(tinted.g, 0.6, places=3)
+        self.assertAlmostEqual(tinted.b, 0.9, places=3)
+        self.assertEqual(classify_font_role("Noto Sans Serif"), "sans")
+
+        p_kin = TextParagraph(
+            spans=[
+                TextSpan(text="あいうえお「『テスト』」とinternationalization_configuration_v2", font=FontSpec(size_pt=10.0)),
+                TextSpan(text="。", font=FontSpec(size_pt=10.0, bold=True)),
+            ]
+        )
+        for ln in wrap_paragraph_runs(p_kin, max_width_pt=72.0):
+            joined = "".join(s.text for s in ln)
+            self.assertFalse(joined.endswith("「『"))
+            self.assertFalse(joined.startswith("。"))
+
+        chart = DrawChart(
+            x=20.0,
+            y=20.0,
+            width=400.0,
+            height=240.0,
+            chart_type="bar",
+            title="100% Stacked & NaN Guard",
+            categories=["ZeroCat", "MixCat", "NaNCat"],
+            series=[
+                ChartSeriesIR(name="S1", values=[0.0, 30.0, float("nan")], data_labels={1: ChartDataLabelIR(text="30")}),
+                ChartSeriesIR(name="S2", values=[0.0, -70.0, float("inf")], data_labels={1: ChartDataLabelIR(text="-70")}),
+            ],
+            grouping="percentStacked",
+        )
+        self.assertGreater(len(decompose_chart_to_primitives(chart)), 5)
+
+        # Verify ReportLab /DCTDecode XObject dedup + pypdfium2 pixel rendering
+        rgb_jpg = BytesIO()
+        Image.new("RGB", (320, 200), (30, 120, 220)).save(rgb_jpg, format="JPEG", quality=85)
+        jpg_bytes = rgb_jpg.getvalue()
+        pages = [
+            PageIR(
+                width_pt=500.0,
+                height_pt=400.0,
+                commands=[DrawImage(x=20.0, y=20.0, width=200.0, height=120.0, image_bytes=bytes(jpg_bytes))],
+            )
+            for _ in range(8)
+        ]
+        conv = OfficeConverter(ConversionOptions(backend="reportlab"))
+        out = BytesIO()
+        assert conv._backend is not None
+        self.assertEqual(conv._backend.render_pages(pages, out), 8)
+        pdf_raw = out.getvalue()
+        self.assertIn(b"/DCTDecode", pdf_raw)
+        self.assertLess(len(pdf_raw), 60_000)
+        import pypdfium2 as pdfium
+
+        pdoc = pdfium.PdfDocument(pdf_raw)
+        r_px, _g_px, b_px = pdoc[0].render(scale=1.0).to_pil().convert("RGB").getpixel((80, 60))
+        pdoc.close()
+        self.assertLess(r_px, 100)
+        self.assertGreater(b_px, 160)
+
+    def test_zip_bomb_and_fastapi_japanese_filename_security(self) -> None:
+        bomb_buf = BytesIO()
+        with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", "<Types/>")
+            zf.writestr("word/document.xml", b"<w:document>" + (b"A" * (3 * 1024 * 1024)) + b"</w:document>")
+        with self.assertRaises(OfficeSecurityError):
+            validate_ooxml_archive(bomb_buf.getvalue(), limits=SecurityLimits(max_compression_ratio=50.0))
+
+        trav_buf = BytesIO()
+        with zipfile.ZipFile(trav_buf, "w") as zf:
+            zf.writestr("../evil.xml", "<x/>")
+            zf.writestr("word/document.xml", "<w:document/>")
+        with self.assertRaises(OfficeSecurityError):
+            convert_bytes(trav_buf.getvalue(), fmt="docx", backend="reportlab")
+
+        _, hdr = sanitize_pdf_content_disposition('監査報告書_2026";evil\r\n.docx')
+        self.assertNotIn("\r", hdr)
+        self.assertNotIn("\n", hdr)
+        self.assertIn("filename*=UTF-8''", hdr)
+
+        try:
+            from fastapi.testclient import TestClient
+            import server
+        except ImportError:
+            self.skipTest("fastapi / httpx not installed")
+
+        jp_docx = self.root / "監査報告書_2026.docx"
+        jp_docx.write_bytes(self.docx_path.read_bytes())
+        with TestClient(server.app) as client:
+            self.assertEqual(client.get("/health").status_code, 200)
+            for b_q in ("auto", "reportlab"):
+                r_ok = client.post(
+                    f"/api/convert?backend={b_q}",
+                    files={"file": ("監査報告書_2026.docx", jp_docx.read_bytes(), "application/octet-stream")},
+                )
+                self.assertEqual(r_ok.status_code, 200)
+                self.assertTrue(r_ok.content.startswith(b"%PDF-"))
+                self.assertIn("filename*=UTF-8''", r_ok.headers.get("content-disposition", ""))
+            r_bad = client.post(
+                "/api/convert?backend=auto",
+                files={"file": ("spoof.docx", b"not_a_zip", "application/octet-stream")},
+            )
+            self.assertEqual(r_bad.status_code, 415)
 
 
 if __name__ == "__main__":
